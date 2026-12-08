@@ -67,18 +67,31 @@ export interface TraceStep {
   latency_ms: number | null
 }
 
-export interface PlanRequest {
-  origin: Coordinate
-  errands: ErrandItem[]
+interface PlanRequestSchedule {
   start_time: string
   end_time: string
   travel_mode?: string
 }
 
+export type PlanRequest = PlanRequestSchedule &
+  (
+    | {
+        prompt: string
+        origin?: never
+        errands?: never
+      }
+    | {
+        prompt?: never
+        origin: Coordinate
+        errands: ErrandItem[]
+      }
+  )
+
 export interface PlanResponse {
   plan: ItineraryPlan
   trace: TraceStep[]
   session_id: string
+  agent_rationale: string
 }
 
 export interface DisruptRequest {

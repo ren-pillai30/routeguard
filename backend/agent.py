@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 from fastapi.encoders import jsonable_encoder
 from google import genai
 from google.genai import types
+from pydantic import BaseModel, Field
 
 from schemas import (
     Coordinate,
@@ -46,6 +47,29 @@ RAIN_SURGE_DURATION_MINUTES = 15
 DEFAULT_TRAFFIC_MULTIPLIER = 1.65
 DEFAULT_TRAFFIC_DELAY_MINUTES = 25.0
 TracePhase = Literal["THINK", "TOOL_CALL", "OBSERVE", "REFLECT", "FINALIZE"]
+PoiCategory = Literal[
+    "pharmacy",
+    "supermarket",
+    "post_office",
+    "courier",
+    "bank",
+    "atm",
+    "bakery",
+    "cafe",
+    "hardware",
+]
+
+
+class PromptErrand(BaseModel):
+    name: str = Field(min_length=1)
+    category: PoiCategory
+    priority: int = 0
+    optional: bool = False
+
+
+class PromptInterpretation(BaseModel):
+    origin_query: str = Field(min_length=1)
+    errands: list[PromptErrand] = Field(min_length=1)
 
 SYSTEM_INSTRUCTIONS = """
 You are RouteGuard's itinerary planning and disruption recovery agent. Use the
@@ -352,6 +376,7 @@ def _summary_data(state: SessionState) -> dict[str, Any]:
     return {
         "purpose": memory.get("purpose"),
         "origin": _dump(memory.get("origin")),
+        "origin_query": memory.get("origin_query"),
         "errands": _dump(memory.get("errands", [])),
         "departure_iso": _dump(memory.get("departure_iso")),
         "deadline_iso": _dump(memory.get("deadline_iso")),
@@ -1219,7 +1244,7 @@ class ReActAgentRunner:
 
 def _new_state(
     purpose: str,
-    origin: Any,
+    origin: Any | None,
     errands: Sequence[Any],
     departure_iso: Any,
     deadline_iso: Any,
@@ -1229,7 +1254,7 @@ def _new_state(
     state.working_memory.update(
         {
             "purpose": purpose,
-            "origin": _point(origin),
+            "origin": _point(origin) if origin is not None else None,
             "errands": [_mapping(errand) for errand in errands],
             "departure_iso": _parse_datetime(departure_iso),
             "deadline_iso": _parse_datetime(deadline_iso),
@@ -1245,8 +1270,15 @@ def _new_state(
 
 def _task_for_plan(state: SessionState) -> str:
     memory = state.working_memory
+    origin_instruction = ""
+    if memory.get("origin_query"):
+        origin_instruction = (
+            "First call geocode_location with this requested starting location: "
+            f"{json.dumps(memory['origin_query'], ensure_ascii=True)}. "
+            "Use the returned coordinates for all subsequent tools. "
+        )
     return (
-        "Create a verified errand itinerary. Search POIs for every errand "
+        f"{origin_instruction}Create a verified errand itinerary. Search POIs for every errand "
         "category, inspect weather for the full schedule, fetch the travel "
         "matrix for the origin and candidate POIs, solve the constraints, and "
         "fetch route geometry before finalizing. Use the exact values in this "
@@ -1254,23 +1286,102 @@ def _task_for_plan(state: SessionState) -> str:
     )
 
 
+async def _interpret_plan_prompt(
+    prompt: str,
+    client: Any,
+) -> tuple[PromptInterpretation, float]:
+    started = time.perf_counter()
+    response = await client.aio.models.generate_content(
+        model=MODEL_NAME,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=(
+                "Convert the user's route request into its starting location and "
+                "ordered errands. Do not invent errands or locations. Use only "
+                "these exact POI categories: pharmacy, supermarket, post_office, "
+                "courier, bank, atm, bakery, cafe, hardware. Preserve task names. "
+                "Mark an errand optional only when the user explicitly makes it "
+                "optional. Set higher priority numbers for more urgent errands."
+            ),
+            response_mime_type="application/json",
+            response_schema=PromptInterpretation,
+            temperature=0,
+        ),
+    )
+    latency_ms = (time.perf_counter() - started) * 1000
+    if isinstance(response.parsed, PromptInterpretation):
+        return response.parsed, latency_ms
+    if response.parsed is not None:
+        return PromptInterpretation.model_validate(response.parsed), latency_ms
+    if response.text:
+        return PromptInterpretation.model_validate_json(response.text), latency_ms
+    raise ValueError("The route request could not be interpreted.")
+
+
 async def run_initial_plan(req: PlanRequest) -> PlanResponse:
+    runner = ReActAgentRunner()
+    origin = req.origin
+    errands = req.errands
+    origin_query: str | None = None
+    interpretation_latency: float | None = None
+    if req.prompt is not None:
+        interpretation, interpretation_latency = await _interpret_plan_prompt(
+            req.prompt.strip(),
+            runner.client,
+        )
+        origin_query = interpretation.origin_query.strip()
+        if not origin_query:
+            raise ValueError("The route request must include a starting location.")
+        origin = None
+        errands = [
+            ErrandItem(
+                item_id=str(uuid.uuid4()),
+                name=item.name.strip(),
+                category=item.category,
+                priority=item.priority,
+                optional=item.optional,
+            )
+            for item in interpretation.errands
+        ]
+    if (origin is None and origin_query is None) or errands is None:
+        raise ValueError("A starting location and errands are required.")
     state = _new_state(
         "initial_plan",
-        req.origin,
-        req.errands,
+        origin,
+        errands,
         req.start_time,
         req.end_time,
         req.travel_mode,
     )
-    runner = ReActAgentRunner()
+    if origin_query is not None:
+        state.working_memory["origin_query"] = origin_query
+        state.trace.append(
+            TraceStep(
+                iteration=0,
+                phase="THINK",
+                thought="Interpreted the natural-language route request.",
+                tool_name=None,
+                tool_args=None,
+                tool_result_summary=(
+                    f"Starting location identified and {len(errands)} errands extracted."
+                ),
+                latency_ms=interpretation_latency,
+            )
+        )
     await runner.run(state, _task_for_plan(state))
     if state.plan is None:
         raise RuntimeError("The agent completed without a plan.")
+    rationale = state.final_rationale.strip()
+    if not rationale:
+        rationale = (
+            "The request was evaluated against the available location, opening-hours, "
+            "weather, travel, and deadline constraints."
+        )
     return PlanResponse(
         plan=state.plan,
         trace=state.trace,
         session_id=state.session_id,
+        agent_rationale=rationale,
     )
 
 

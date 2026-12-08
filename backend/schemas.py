@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class Coordinate(BaseModel):
@@ -77,17 +77,34 @@ class TraceStep(BaseModel):
 
 
 class PlanRequest(BaseModel):
-    origin: Coordinate
-    errands: list[ErrandItem]
+    origin: Coordinate | None = None
+    errands: list[ErrandItem] | None = None
+    prompt: str | None = Field(default=None, min_length=1)
     start_time: datetime
     end_time: datetime
     travel_mode: str = "bike"
+
+    @model_validator(mode="after")
+    def validate_request_source(self) -> PlanRequest:
+        if self.prompt is not None:
+            if not self.prompt.strip():
+                raise ValueError("prompt must not be empty.")
+            if self.origin is not None or self.errands is not None:
+                raise ValueError(
+                    "Provide either prompt or structured origin and errands."
+                )
+        elif self.origin is None or self.errands is None:
+            raise ValueError(
+                "Provide either prompt or structured origin and errands."
+            )
+        return self
 
 
 class PlanResponse(BaseModel):
     plan: ItineraryPlan
     trace: list[TraceStep] = Field(default_factory=list)
     session_id: str
+    agent_rationale: str
 
 
 class DisruptRequest(BaseModel):
