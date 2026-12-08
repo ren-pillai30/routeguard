@@ -7,6 +7,7 @@ import httpx
 
 from schemas import WeatherWindow
 from tools.cache import get_cached, set_cached
+from tools.http_utils import parse_json_response
 
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
@@ -64,8 +65,10 @@ async def get_weather_window(
     }
     async with httpx.AsyncClient(timeout=20) as client:
         response = await client.get(OPEN_METEO_URL, params=params)
-        response.raise_for_status()
-        forecast = response.json()
+        forecast = parse_json_response(response, "Open-Meteo")
+
+    if not isinstance(forecast, dict):
+        raise RuntimeError("Open-Meteo returned an invalid forecast payload.")
 
     records: dict[datetime, dict[str, float]] = {}
     for resolution in ("minutely_15", "hourly"):

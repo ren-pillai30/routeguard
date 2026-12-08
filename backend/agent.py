@@ -1797,6 +1797,26 @@ def _task_for_plan(state: SessionState) -> str:
     )
 
 
+def _parse_prompt_interpretation(text: str) -> PromptInterpretation:
+    content = text.strip()
+    if content.startswith("```"):
+        lines = content.splitlines()
+        if lines and lines[0].strip().casefold() in {"```", "```json"}:
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        content = "\n".join(lines).strip()
+    if not content:
+        raise ValueError("The route request could not be interpreted.")
+    try:
+        value = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            "The route request returned invalid JSON and could not be interpreted."
+        ) from exc
+    return PromptInterpretation.model_validate(value)
+
+
 async def _interpret_plan_prompt(
     prompt: str,
     client: Any,
@@ -1824,9 +1844,7 @@ async def _interpret_plan_prompt(
         return response.parsed, latency_ms
     if response.parsed is not None:
         return PromptInterpretation.model_validate(response.parsed), latency_ms
-    if response.text:
-        return PromptInterpretation.model_validate_json(response.text), latency_ms
-    raise ValueError("The route request could not be interpreted.")
+    return _parse_prompt_interpretation(response.text or ""), latency_ms
 
 
 async def run_initial_plan(req: PlanRequest) -> PlanResponse:

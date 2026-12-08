@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 
 from schemas import Coordinate
+from tools.http_utils import parse_json_response
 
 
 OSRM_BASE_URL = "https://router.project-osrm.org"
@@ -43,8 +44,10 @@ async def get_travel_matrix(
             f"{OSRM_BASE_URL}/table/v1/driving/{coordinate_path}",
             params={"annotations": "duration"},
         )
-        response.raise_for_status()
-        result = response.json()
+        result = parse_json_response(response, "OSRM table")
+
+    if not isinstance(result, dict):
+        raise RuntimeError("OSRM table returned an invalid response payload.")
 
     if result.get("code") != "Ok":
         raise RuntimeError(f"OSRM table request failed: {result.get('code')}.")
@@ -75,8 +78,10 @@ async def fetch_route_geometry(
             f"{OSRM_BASE_URL}/route/v1/driving/{coordinate_path}",
             params={"overview": "full", "geometries": "geojson"},
         )
-        response.raise_for_status()
-        result = response.json()
+        result = parse_json_response(response, "OSRM route")
+
+    if not isinstance(result, dict):
+        raise RuntimeError("OSRM route returned an invalid response payload.")
 
     if result.get("code") != "Ok" or not result.get("routes"):
         raise RuntimeError(f"OSRM route request failed: {result.get('code')}.")

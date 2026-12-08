@@ -9,13 +9,18 @@ from typing import Any
 import httpx
 
 from tools.cache import get_cached, set_cached
+from tools.http_utils import parse_json_response
 
 
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
-OVERPASS_FALLBACK_URL = "https://overpass.kumi.systems/api/interpreter"
+OVERPASS_FALLBACK_URLS = (
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+)
+OVERPASS_ENDPOINTS = (OVERPASS_URL, *OVERPASS_FALLBACK_URLS)
 OVERPASS_CLIENT_TIMEOUT_SECONDS = 6.0
 OVERPASS_PRIMARY_BUDGET_SECONDS = 1.5
-OVERPASS_FALLBACK_BUDGET_SECONDS = 3.0
+OVERPASS_FALLBACK_BUDGET_SECONDS = 1.5
 
 CATEGORY_FILTERS = {
     "pharmacy": ['["amenity"="pharmacy"]'],
@@ -161,19 +166,25 @@ async def search_pois(
             timeout=OVERPASS_CLIENT_TIMEOUT_SECONDS
         ) as client:
             elements = None
-            for endpoint, budget in (
-                (OVERPASS_URL, OVERPASS_PRIMARY_BUDGET_SECONDS),
-                (OVERPASS_FALLBACK_URL, OVERPASS_FALLBACK_BUDGET_SECONDS),
-            ):
+            for index, endpoint in enumerate(OVERPASS_ENDPOINTS):
+                budget = (
+                    OVERPASS_PRIMARY_BUDGET_SECONDS
+                    if index == 0
+                    else OVERPASS_FALLBACK_BUDGET_SECONDS
+                )
                 try:
                     response = await asyncio.wait_for(
                         client.post(endpoint, data={"data": query}),
                         timeout=budget,
                     )
-                    response.raise_for_status()
-                    elements = response.json().get("elements", [])
+                    payload = parse_json_response(response, "Overpass")
+                    if not isinstance(payload, dict) or not isinstance(
+                        payload.get("elements"), list
+                    ):
+                        continue
+                    elements = payload["elements"]
                     break
-                except (httpx.HTTPError, asyncio.TimeoutError):
+                except (httpx.HTTPError, asyncio.TimeoutError, RuntimeError):
                     continue
     except httpx.HTTPError:
         elements = None
@@ -186,6 +197,8 @@ async def search_pois(
 
     candidates: list[dict[str, Any]] = []
     for element in elements:
+        if not isinstance(element, Mapping):
+            continue
         poi_id = f"{element.get('type')}/{element.get('id')}"
         if poi_id in excluded_ids or str(element.get("id")) in excluded_ids:
             continue
