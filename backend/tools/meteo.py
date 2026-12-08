@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 
 from schemas import WeatherWindow
+from tools.cache import get_cached, set_cached
 
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
@@ -39,6 +40,18 @@ async def get_weather_window(
     end = _as_utc(end_iso)
     if end <= start:
         raise ValueError("end_iso must be later than start_iso.")
+
+    cache_key = (
+        "weather",
+        round(lat, 3),
+        round(lon, 3),
+        start.isoformat(),
+        end.isoformat(),
+        _rain_surge_enabled(weather_override),
+    )
+    cached = get_cached(cache_key)
+    if cached is not None:
+        return cached
 
     params = {
         "latitude": lat,
@@ -120,9 +133,11 @@ async def get_weather_window(
         if rain_alert
         else "No significant precipitation is forecast during this window."
     )
-    return {
+    result = {
         "max_precipitation_probability": max_probability,
         "rain_alert": rain_alert,
         "windows": windows,
         "advisory": advisory,
     }
+    set_cached(cache_key, result)
+    return result

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import httpx
 
+from tools.cache import get_cached, set_cached
+
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 USER_AGENT = "RouteGuard/1.0"
@@ -14,6 +16,11 @@ async def geocode_location(query: str) -> dict[str, str | float]:
             "error": "A location query is required.",
             "hint": "Enter a place name or address and try again.",
         }
+
+    cache_key = ("geocode", normalized_query.casefold())
+    cached = get_cached(cache_key)
+    if cached is not None:
+        return cached
 
     try:
         async with httpx.AsyncClient(timeout=20) as client:
@@ -37,8 +44,10 @@ async def geocode_location(query: str) -> dict[str, str | float]:
         }
 
     result = results[0]
-    return {
+    result = {
         "lat": float(result["lat"]),
         "lon": float(result["lon"]),
         "display_name": result["display_name"],
     }
+    set_cached(cache_key, result)
+    return result

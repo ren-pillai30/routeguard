@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -7,8 +8,14 @@ from typing import Any
 
 import httpx
 
+from tools.cache import get_cached, set_cached
+
 
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+OVERPASS_FALLBACK_URL = "https://overpass.kumi.systems/api/interpreter"
+OVERPASS_CLIENT_TIMEOUT_SECONDS = 6.0
+OVERPASS_PRIMARY_BUDGET_SECONDS = 1.5
+OVERPASS_FALLBACK_BUDGET_SECONDS = 3.0
 
 CATEGORY_FILTERS = {
     "pharmacy": ['["amenity"="pharmacy"]'],
@@ -129,24 +136,54 @@ async def search_pois(
     if radius_meters <= 0:
         raise ValueError("radius_meters must be greater than zero.")
 
+    excluded_ids = set(closed_poi_ids or ())
+    cache_key = (
+        "pois",
+        round(lat, 3),
+        round(lon, 3),
+        normalized_category,
+        radius_meters,
+        tuple(sorted(excluded_ids)),
+    )
+    cached = get_cached(cache_key)
+    if cached is not None:
+        return cached
+
     selectors = "\n".join(
-        f'nwr(around:{radius_meters},{lat},{lon}){tag_filter};'
+        f'{element_type}(around:{radius_meters},{lat},{lon}){tag_filter};'
+        for element_type in ("node", "way")
         for tag_filter in filters
     )
-    query = f"[out:json][timeout:25];({selectors});out center tags;"
+    query = f"[out:json][timeout:4];({selectors});out center 8;"
 
     try:
-        async with httpx.AsyncClient(timeout=35) as client:
-            response = await client.post(OVERPASS_URL, data={"data": query})
-            response.raise_for_status()
-            elements = response.json().get("elements", [])
+        async with httpx.AsyncClient(
+            timeout=OVERPASS_CLIENT_TIMEOUT_SECONDS
+        ) as client:
+            elements = None
+            for endpoint, budget in (
+                (OVERPASS_URL, OVERPASS_PRIMARY_BUDGET_SECONDS),
+                (OVERPASS_FALLBACK_URL, OVERPASS_FALLBACK_BUDGET_SECONDS),
+            ):
+                try:
+                    response = await asyncio.wait_for(
+                        client.post(endpoint, data={"data": query}),
+                        timeout=budget,
+                    )
+                    response.raise_for_status()
+                    elements = response.json().get("elements", [])
+                    break
+                except (httpx.HTTPError, asyncio.TimeoutError):
+                    continue
     except httpx.HTTPError:
+        elements = None
+
+    if elements is None:
         return {
             "candidates": [],
             "hint": "The point-of-interest service could not be reached.",
         }
 
-    excluded_ids = set(closed_poi_ids or ())
     candidates: list[dict[str, Any]] = []
     for element in elements:
         poi_id = f"{element.get('type')}/{element.get('id')}"
@@ -182,8 +219,11 @@ async def search_pois(
 
     candidates.sort(key=lambda candidate: candidate["distance_m"])
     if not candidates:
-        return {
+        result = {
             "candidates": [],
             "hint": "No matching places were found within the requested radius.",
         }
-    return {"candidates": candidates[:6]}
+    else:
+        result = {"candidates": candidates[:6]}
+    set_cached(cache_key, result)
+    return result

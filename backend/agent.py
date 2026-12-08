@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
+import json
 import os
+import time
+import uuid
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -8,10 +13,6 @@ from dotenv import load_dotenv
 env_path = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=env_path, override=True)
 
-import json
-import inspect
-import time
-import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -110,9 +111,13 @@ the lowest-priority optional errand and re-run the solver. Never drop a required
 errand. Fetch route GeoJSON with fetch_route_geometry before finalizing a
 feasible itinerary. Explain actions with concise rationale, not hidden
 reasoning. Batch independent function calls in one turn instead of making one
-tool call per iteration. If the origin is not geocoded, call geocode_location
-first. After its result, call search_pois for every errand category and
-get_weather_window together in the same turn. When those results are available, call get_travel_matrix with candidate_ids,
+tool call per iteration. For initial planning with an origin_query, Turn 1 must
+call only geocode_location. Turn 2 must call search_pois once for every unique
+errand category and get_weather_window in the same response, with all calls
+issued together. Never split those searches or the weather lookup across turns.
+When the origin is already known, issue that same batch in Turn 1. For recovery
+with a known origin, issue that batch immediately. When those results are
+available, call get_travel_matrix with candidate_ids,
 then verify_and_solve_itinerary with its matrix_id. Candidate, weather, and
 matrix data are retained in backend working memory. If the solver reports
 FEASIBLE, call fetch_route_geometry next and finalize immediately after it
@@ -373,11 +378,11 @@ def _record(
 def _summary(result: Any) -> str:
     if isinstance(result, Mapping):
         if "candidates" in result:
-            candidates = result["candidates"]
-            candidate_ids = [
-                candidate.get("poi_id")
-                for candidate in candidates
-                if isinstance(candidate, Mapping) and candidate.get("poi_id")
+            candidate_ids = result.get("candidate_ids") or [
+                candidate.get("id") or candidate.get("poi_id")
+                for candidate in result["candidates"]
+                if isinstance(candidate, Mapping)
+                and (candidate.get("id") or candidate.get("poi_id"))
             ]
             status = "ok" if candidate_ids else "empty"
             return (
@@ -473,6 +478,7 @@ def _summary_data(state: SessionState) -> dict[str, Any]:
             category: len(candidates)
             for category, candidates in memory.get("candidate_pois", {}).items()
         },
+        "search_radii_meters": memory.get("radius_by_category", {}),
         "weather_max_probability": memory.get("max_rain_probability", 0.0),
         "closed_poi_ids": sorted(memory.get("closed_poi_ids", set())),
         "recovery_action": memory.get("recovery_action"),
@@ -484,7 +490,7 @@ def _summary_data(state: SessionState) -> dict[str, Any]:
 
 
 class ReActAgentRunner:
-    max_iterations = 14
+    max_iterations = 7
     model_name = MODEL_NAME
 
     def __init__(self, client: Any | None = None) -> None:
@@ -526,6 +532,20 @@ class ReActAgentRunner:
             tool_args,
             tool_result_summary,
         )
+
+    def _prioritize_covered_candidates(self, state: SessionState) -> None:
+        if not state.working_memory.get("prioritize_covered"):
+            return
+        for category, candidates in list(
+            state.working_memory.get("candidate_pois", {}).items()
+        ):
+            state.working_memory["candidate_pois"][category] = sorted(
+                candidates,
+                key=lambda candidate: (
+                    candidate.get("exposure") != "covered",
+                    float(candidate.get("distance_m", 0)),
+                ),
+            )
 
     async def _invoke(
         self,
@@ -572,10 +592,16 @@ class ReActAgentRunner:
             "lon": arguments["lon"],
         })
         radius_by_category = state.working_memory.setdefault("radius_by_category", {})
+        next_search_radius_by_category = state.working_memory.setdefault(
+            "next_search_radius_by_category", {}
+        )
         current_radius = int(
             arguments.get(
                 "radius_meters",
-                radius_by_category.get(category, DEFAULT_SEARCH_RADIUS_METERS),
+                next_search_radius_by_category.get(
+                    category,
+                    radius_by_category.get(category, DEFAULT_SEARCH_RADIUS_METERS),
+                ),
             )
         )
         pending_category = state.working_memory.get("expand_radius_category")
@@ -592,13 +618,6 @@ class ReActAgentRunner:
             state.working_memory.pop("expand_radius_category", None)
 
         radii = [current_radius]
-        if current_radius <= EXPANDED_SEARCH_RADII_METERS[0]:
-            radii.extend(
-                radius
-                for radius in EXPANDED_SEARCH_RADII_METERS
-                if radius > current_radius
-            )
-
         result: dict[str, Any] = {"candidates": []}
         used_radius = current_radius
         for radius in radii:
@@ -629,6 +648,20 @@ class ReActAgentRunner:
             if candidate.get("poi_id")
             not in state.working_memory.get("closed_poi_ids", set())
         ]
+        next_radius = next(
+            (
+                radius
+                for radius in EXPANDED_SEARCH_RADII_METERS
+                if radius > used_radius
+            ),
+            None,
+        )
+        if candidates:
+            next_search_radius_by_category.pop(category, None)
+        elif next_radius is not None:
+            next_search_radius_by_category[category] = next_radius
+        else:
+            next_search_radius_by_category.pop(category, None)
         if state.working_memory.get("prioritize_covered"):
             candidates.sort(
                 key=lambda candidate: (
@@ -646,16 +679,31 @@ class ReActAgentRunner:
             )
         if candidates and used_radius > DEFAULT_SEARCH_RADIUS_METERS:
             state.working_memory["healed"] = True
+        compact_candidates = [
+            {
+                "id": candidate["poi_id"],
+                "name": candidate["name"],
+                "lat": candidate["lat"],
+                "lon": candidate["lon"],
+                "is_covered": candidate["exposure"] == "covered",
+                "closing_time": candidate["close_time"],
+            }
+            for candidate in sorted(
+                candidates,
+                key=lambda candidate: float(candidate.get("distance_m", 0)),
+            )[:4]
+        ]
         return {
             "tool_id": "search_pois",
             "status": "ok" if candidates else "empty",
             "category": category,
-            "candidates": candidates,
+            "candidates": compact_candidates,
             "candidate_ids": [
                 candidate["poi_id"]
                 for candidate in candidates
             ],
             "radius_meters": used_radius,
+            "next_radius_meters": next_radius if not candidates else None,
             "hint": result.get("hint"),
         }
 
@@ -769,17 +817,7 @@ class ReActAgentRunner:
         state.working_memory["prioritize_covered"] = (
             max_probability >= RAIN_PRIORITY_THRESHOLD
         )
-        if state.working_memory["prioritize_covered"]:
-            for category, candidates in state.working_memory.get(
-                "candidate_pois", {}
-            ).items():
-                state.working_memory["candidate_pois"][category] = sorted(
-                    candidates,
-                    key=lambda candidate: (
-                        candidate.get("exposure") != "covered",
-                        float(candidate.get("distance_m", 0)),
-                    ),
-                )
+        self._prioritize_covered_candidates(state)
         return {
             "tool_id": "get_weather_window",
             "status": "ok" if windows else "empty",
@@ -1632,25 +1670,44 @@ class ReActAgentRunner:
                 )
                 continue
 
+            tool_calls = []
             for function_call in function_calls:
                 function_name = function_call.name
                 if not function_name:
                     raise ValueError("The model returned a function call without a name.")
                 function_arguments = dict(function_call.args or {})
-                result = await self._execute_tool(
-                    state,
-                    iteration,
-                    function_name,
-                    function_arguments,
+                tool_calls.append(
+                    (function_call, function_name, function_arguments)
                 )
+            tool_results = await asyncio.gather(
+                *(
+                    self._execute_tool(
+                        state,
+                        iteration,
+                        function_name,
+                        function_arguments,
+                    )
+                    for _, function_name, function_arguments in tool_calls
+                )
+            )
+            if (
+                any(name == "get_weather_window" for _, name, _ in tool_calls)
+                and any(name == "search_pois" for _, name, _ in tool_calls)
+            ):
+                self._prioritize_covered_candidates(state)
+            for (function_call, function_name, _), result in zip(
+                tool_calls, tool_results
+            ):
                 state.contents.append(
                     types.Content(
                         role="user",
                         parts=[
-                            types.Part.from_function_response(
-                                name=function_name,
-                                response={"result": _dump(result)},
-                                id=function_call.id,
+                            types.Part(
+                                function_response=types.FunctionResponse(
+                                    name=function_name,
+                                    response={"result": _dump(result)},
+                                    id=function_call.id,
+                                )
                             )
                         ],
                     )
