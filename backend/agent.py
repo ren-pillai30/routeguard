@@ -1,0 +1,1425 @@
+from __future__ import annotations
+
+import json
+import inspect
+import time
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal
+
+from dotenv import load_dotenv
+from fastapi.encoders import jsonable_encoder
+from google import genai
+from google.genai import types
+
+from schemas import (
+    Coordinate,
+    DiffSummary,
+    DisruptRequest,
+    DisruptResponse,
+    ErrandItem,
+    ItineraryPlan,
+    PlanRequest,
+    PlanResponse,
+    POICandidate,
+    ScheduledStop,
+    TraceStep,
+)
+from solver import verify_and_solve_itinerary
+from tools import (
+    fetch_route_geometry,
+    geocode_location,
+    get_travel_matrix,
+    get_weather_window,
+    search_pois,
+)
+
+
+MODEL_NAME = "gemini-2.5-flash"
+DEFAULT_SEARCH_RADIUS_METERS = 3500
+EXPANDED_SEARCH_RADII_METERS = (7000, 9000)
+RAIN_PRIORITY_THRESHOLD = 40.0
+RAIN_SURGE_PROBABILITY = 90.0
+RAIN_SURGE_DURATION_MINUTES = 15
+DEFAULT_TRAFFIC_MULTIPLIER = 1.65
+DEFAULT_TRAFFIC_DELAY_MINUTES = 25.0
+TracePhase = Literal["THINK", "TOOL_CALL", "OBSERVE", "REFLECT", "FINALIZE"]
+
+SYSTEM_INSTRUCTIONS = """
+You are RouteGuard's itinerary planning and disruption recovery agent. Use the
+declared tools to gather current place, weather, and travel data and verify every
+itinerary with verify_and_solve_itinerary. Keep concise working-memory notes
+about candidate places, weather, closures, traffic, radius tried, solver
+failures, and dropped optional errands. Do not claim a route is feasible unless
+the solver verifies it. After an empty place search, expand the category radius
+to 7000m and then 9000m. If a stop would close before the visit can finish,
+search expanded-radius alternatives for that category. At precipitation
+probability of 40% or greater, investigate covered places first. On constraint
+conflict, search closer corridor alternatives first; if still infeasible, drop
+the lowest-priority optional errand and re-run the solver. Never drop a required
+errand. Fetch route GeoJSON with fetch_route_geometry before finalizing a
+feasible itinerary. Explain actions with concise rationale, not hidden
+reasoning.
+""".strip()
+
+
+def _function_declaration(
+    name: str,
+    description: str,
+    properties: dict[str, Any],
+    required: list[str],
+) -> types.FunctionDeclaration:
+    return types.FunctionDeclaration(
+        name=name,
+        description=description,
+        parameters_json_schema={
+            "type": "object",
+            "properties": properties,
+            "required": required,
+        },
+    )
+
+
+_coordinate_schema = {
+    "type": "object",
+    "properties": {
+        "lat": {"type": "number"},
+        "lon": {"type": "number"},
+    },
+    "required": ["lat", "lon"],
+}
+_errand_schema = {
+    "type": "object",
+    "properties": {
+        "item_id": {"type": "string"},
+        "name": {"type": "string"},
+        "category": {"type": "string"},
+        "priority": {"type": "integer"},
+        "optional": {"type": "boolean"},
+        "service_minutes": {"type": "number"},
+    },
+    "required": ["item_id", "name", "category"],
+}
+_poi_schema = {
+    "type": "object",
+    "properties": {
+        "poi_id": {"type": "string"},
+        "name": {"type": "string"},
+        "category": {"type": "string"},
+        "lat": {"type": "number"},
+        "lon": {"type": "number"},
+        "distance_m": {"type": "number"},
+        "open_time": {"type": "string"},
+        "close_time": {"type": "string"},
+        "exposure": {"type": "string", "enum": ["covered", "outdoor"]},
+        "closed_override": {"type": "boolean"},
+    },
+    "required": [
+        "poi_id",
+        "name",
+        "category",
+        "lat",
+        "lon",
+        "distance_m",
+        "open_time",
+        "close_time",
+        "exposure",
+        "closed_override",
+    ],
+}
+_weather_window_schema = {
+    "type": "object",
+    "properties": {
+        "start_iso": {"type": "string"},
+        "end_iso": {"type": "string"},
+        "precipitation_probability": {"type": "number"},
+        "precipitation_mm": {"type": "number"},
+    },
+    "required": [
+        "start_iso",
+        "end_iso",
+        "precipitation_probability",
+        "precipitation_mm",
+    ],
+}
+_matrix_schema = {
+    "type": "array",
+    "items": {"type": "array", "items": {"type": ["number", "null"]}},
+}
+
+FUNCTION_DECLARATIONS = [
+    _function_declaration(
+        "geocode_location",
+        "Resolve a place name or address into latitude and longitude.",
+        {"query": {"type": "string"}},
+        ["query"],
+    ),
+    _function_declaration(
+        "search_pois",
+        "Find nearby OpenStreetMap places for one errand category.",
+        {
+            "lat": {"type": "number"},
+            "lon": {"type": "number"},
+            "category": {"type": "string"},
+            "radius_meters": {"type": "integer"},
+            "closed_poi_ids": {"type": "array", "items": {"type": "string"}},
+        },
+        ["lat", "lon", "category"],
+    ),
+    _function_declaration(
+        "get_weather_window",
+        "Get precipitation forecasts for the itinerary time window.",
+        {
+            "lat": {"type": "number"},
+            "lon": {"type": "number"},
+            "start_iso": {"type": "string"},
+            "end_iso": {"type": "string"},
+            "weather_override": {"type": "object"},
+        },
+        ["lat", "lon", "start_iso", "end_iso"],
+    ),
+    _function_declaration(
+        "get_travel_matrix",
+        "Get the OSRM travel-time matrix in minutes for ordered coordinates.",
+        {
+            "coordinates": {
+                "type": "array",
+                "items": _coordinate_schema,
+            },
+            "traffic_multiplier": {"type": "number"},
+            "blocked_edges": {
+                "type": "array",
+                "items": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                },
+            },
+        },
+        ["coordinates"],
+    ),
+    _function_declaration(
+        "verify_and_solve_itinerary",
+        "Evaluate candidate stop orders against closing times, travel, weather, and the deadline.",
+        {
+            "origin": _coordinate_schema,
+            "errands": {"type": "array", "items": _errand_schema},
+            "candidate_pois": {"type": "array", "items": _poi_schema},
+            "travel_matrix": _matrix_schema,
+            "weather_windows": {
+                "type": "array",
+                "items": _weather_window_schema,
+            },
+            "departure_iso": {"type": "string"},
+            "deadline_iso": {"type": "string"},
+            "travel_mode": {"type": "string"},
+        },
+        [
+            "origin",
+            "errands",
+            "candidate_pois",
+            "travel_matrix",
+            "weather_windows",
+            "departure_iso",
+            "deadline_iso",
+        ],
+    ),
+    _function_declaration(
+        "fetch_route_geometry",
+        "Fetch a full GeoJSON route geometry for ordered coordinates.",
+        {
+            "ordered_coordinates": {
+                "type": "array",
+                "items": _coordinate_schema,
+            }
+        },
+        ["ordered_coordinates"],
+    ),
+]
+
+GENAI_TOOLS = [types.Tool(function_declarations=FUNCTION_DECLARATIONS)]
+
+
+@dataclass
+class SessionState:
+    session_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    working_memory: dict[str, Any] = field(default_factory=dict)
+    trace: list[TraceStep] = field(default_factory=list)
+    contents: list[types.Content] = field(default_factory=list)
+    iteration: int = 0
+    plan: ItineraryPlan | None = None
+    final_rationale: str = ""
+
+
+SESSIONS: dict[str, SessionState] = {}
+
+
+def _dump(value: Any) -> Any:
+    return jsonable_encoder(value)
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    if isinstance(value, Mapping):
+        return dict(value)
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    if hasattr(value, "dict"):
+        return value.dict()
+    raise TypeError("Expected a mapping or Pydantic model.")
+
+
+def _category(value: str) -> str:
+    return value.strip().lower().replace(" ", "_")
+
+
+def _point(value: Any) -> dict[str, float]:
+    coordinate = _mapping(value)
+    return {"lat": float(coordinate["lat"]), "lon": float(coordinate["lon"])}
+
+
+def _parse_datetime(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _record(
+    state: SessionState,
+    iteration: int,
+    phase: TracePhase,
+    thought: str,
+    latency_ms: float,
+    tool_name: str | None = None,
+    tool_args: dict[str, Any] | None = None,
+    tool_result_summary: str | None = None,
+) -> None:
+    state.trace.append(
+        TraceStep(
+            iteration=iteration,
+            phase=phase,
+            thought=thought,
+            tool_name=tool_name,
+            tool_args=_dump(tool_args) if tool_args is not None else None,
+            tool_result_summary=tool_result_summary,
+            latency_ms=max(0.0, latency_ms),
+        )
+    )
+
+
+def _summary(result: Any) -> str:
+    if isinstance(result, Mapping):
+        if "candidates" in result:
+            return f"{len(result['candidates'])} candidates"
+        if result.get("status"):
+            return f"status={result['status']}"
+        if "windows" in result:
+            return (
+                f"{len(result['windows'])} weather windows; "
+                f"maximum precipitation probability "
+                f"{result.get('max_precipitation_probability', 0)}%"
+            )
+        if "routes" in result:
+            return "route geometry received"
+    if isinstance(result, Sequence) and not isinstance(result, (str, bytes)):
+        return f"{len(result)} entries"
+    return str(result)[:240]
+
+
+def _candidate_list(state: SessionState) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for group in state.working_memory.get("candidate_pois", {}).values():
+        for candidate in group:
+            if candidate["poi_id"] not in seen:
+                candidates.append(dict(candidate))
+                seen.add(candidate["poi_id"])
+    return candidates
+
+
+def _weather_windows(state: SessionState) -> list[dict[str, Any]]:
+    return list(state.working_memory.get("weather_windows", []))
+
+
+def _summary_data(state: SessionState) -> dict[str, Any]:
+    memory = state.working_memory
+    return {
+        "purpose": memory.get("purpose"),
+        "origin": _dump(memory.get("origin")),
+        "errands": _dump(memory.get("errands", [])),
+        "departure_iso": _dump(memory.get("departure_iso")),
+        "deadline_iso": _dump(memory.get("deadline_iso")),
+        "travel_mode": memory.get("travel_mode", "bike"),
+        "candidate_counts": {
+            category: len(candidates)
+            for category, candidates in memory.get("candidate_pois", {}).items()
+        },
+        "weather_max_probability": memory.get("max_rain_probability", 0.0),
+        "closed_poi_ids": sorted(memory.get("closed_poi_ids", set())),
+        "recovery_action": memory.get("recovery_action"),
+        "last_solver_result": memory.get("last_solver_result"),
+        "dropped_item_ids": [
+            errand["item_id"] for errand in memory.get("dropped_errands", [])
+        ],
+    }
+
+
+class ReActAgentRunner:
+    max_iterations = 8
+    model_name = MODEL_NAME
+
+    def __init__(self, client: Any | None = None) -> None:
+        load_dotenv()
+        self.client = client if client is not None else genai.Client()
+
+    def _append_trace(
+        self,
+        state: SessionState,
+        iteration: int,
+        phase: TracePhase,
+        thought: str,
+        latency_ms: float = 0.0,
+        tool_name: str | None = None,
+        tool_args: dict[str, Any] | None = None,
+        tool_result_summary: str | None = None,
+    ) -> None:
+        _record(
+            state,
+            iteration,
+            phase,
+            thought,
+            latency_ms,
+            tool_name,
+            tool_args,
+            tool_result_summary,
+        )
+
+    async def _invoke(
+        self,
+        state: SessionState,
+        iteration: int,
+        tool_name: str,
+        arguments: dict[str, Any],
+        function: Any,
+    ) -> Any:
+        started = time.perf_counter()
+        result = function(**arguments)
+        if inspect.isawaitable(result):
+            result = await result
+        latency_ms = (time.perf_counter() - started) * 1000
+        self._append_trace(
+            state,
+            iteration,
+            "TOOL_CALL",
+            f"Called {tool_name}.",
+            latency_ms,
+            tool_name,
+            arguments,
+        )
+        self._append_trace(
+            state,
+            iteration,
+            "OBSERVE",
+            f"Observed the result of {tool_name}.",
+            0.0,
+            tool_name,
+            tool_result_summary=_summary(result),
+        )
+        return result
+
+    async def _search(
+        self,
+        state: SessionState,
+        iteration: int,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        category = _category(str(arguments["category"]))
+        origin = _point(state.working_memory.get("origin") or {
+            "lat": arguments["lat"],
+            "lon": arguments["lon"],
+        })
+        radius_by_category = state.working_memory.setdefault("radius_by_category", {})
+        current_radius = int(
+            arguments.get(
+                "radius_meters",
+                radius_by_category.get(category, DEFAULT_SEARCH_RADIUS_METERS),
+            )
+        )
+        pending_category = state.working_memory.get("expand_radius_category")
+        if pending_category == category:
+            previous_radius = radius_by_category.get(category, DEFAULT_SEARCH_RADIUS_METERS)
+            current_radius = next(
+                (
+                    radius
+                    for radius in EXPANDED_SEARCH_RADII_METERS
+                    if radius > previous_radius
+                ),
+                previous_radius,
+            )
+            state.working_memory.pop("expand_radius_category", None)
+
+        radii = [current_radius]
+        if current_radius <= EXPANDED_SEARCH_RADII_METERS[0]:
+            radii.extend(
+                radius
+                for radius in EXPANDED_SEARCH_RADII_METERS
+                if radius > current_radius
+            )
+
+        result: dict[str, Any] = {"candidates": []}
+        used_radius = current_radius
+        for radius in radii:
+            used_radius = radius
+            search_args = {
+                "lat": origin["lat"],
+                "lon": origin["lon"],
+                "category": category,
+                "radius_meters": radius,
+                "closed_poi_ids": sorted(
+                    state.working_memory.get("closed_poi_ids", set())
+                ),
+            }
+            result = await self._invoke(
+                state,
+                iteration,
+                "search_pois",
+                search_args,
+                search_pois,
+            )
+            if result.get("candidates"):
+                break
+
+        radius_by_category[category] = used_radius
+        candidates = [
+            _mapping(candidate)
+            for candidate in result.get("candidates", [])
+            if candidate.get("poi_id")
+            not in state.working_memory.get("closed_poi_ids", set())
+        ]
+        if state.working_memory.get("prioritize_covered"):
+            candidates.sort(
+                key=lambda candidate: (
+                    candidate.get("exposure") != "covered",
+                    float(candidate.get("distance_m", 0)),
+                )
+            )
+        state.working_memory.setdefault("candidate_pois", {})[category] = candidates
+        state.working_memory["recovery_action"] = (
+            f"searched {category} within {used_radius}m"
+        )
+        if not candidates and used_radius >= EXPANDED_SEARCH_RADII_METERS[-1]:
+            state.working_memory["recovery_action"] = (
+                f"no open {category} locations found within {used_radius}m"
+            )
+        if candidates and used_radius > DEFAULT_SEARCH_RADIUS_METERS:
+            state.working_memory["healed"] = True
+        return {
+            "candidates": candidates,
+            "radius_meters": used_radius,
+            "hint": result.get("hint"),
+        }
+
+    def _weather_override(
+        self,
+        state: SessionState,
+        windows: Sequence[Any],
+    ) -> list[dict[str, Any]]:
+        surge_start_value = state.working_memory.get("rain_surge_at")
+        if surge_start_value is None:
+            return [_mapping(window) for window in windows]
+
+        surge_start = _parse_datetime(surge_start_value)
+        surge_end = surge_start + timedelta(minutes=RAIN_SURGE_DURATION_MINUTES)
+        probability = float(
+            state.working_memory.get(
+                "rain_surge_probability",
+                RAIN_SURGE_PROBABILITY,
+            )
+        )
+        updated: list[dict[str, Any]] = []
+        surge_covered = False
+        for value in windows:
+            window = _mapping(value)
+            start = _parse_datetime(window["start_iso"])
+            end = _parse_datetime(window["end_iso"])
+            split_points = sorted(
+                {
+                    start,
+                    end,
+                    *(
+                        [surge_start]
+                        if start < surge_start < end
+                        else []
+                    ),
+                    *(
+                        [surge_end]
+                        if start < surge_end < end
+                        else []
+                    ),
+                }
+            )
+            for segment_start, segment_end in zip(split_points, split_points[1:]):
+                is_surge = segment_start < surge_end and segment_end > surge_start
+                updated.append(
+                    {
+                        **window,
+                        "start_iso": segment_start,
+                        "end_iso": segment_end,
+                        "precipitation_probability": (
+                            probability
+                            if is_surge
+                            else float(window["precipitation_probability"])
+                        ),
+                    }
+                )
+                surge_covered = surge_covered or is_surge
+
+        if not surge_covered:
+            updated.append(
+                {
+                    "start_iso": surge_start,
+                    "end_iso": surge_end,
+                    "precipitation_probability": probability,
+                    "precipitation_mm": 0.0,
+                }
+            )
+        updated.sort(key=lambda window: _parse_datetime(window["start_iso"]))
+        return updated
+
+    async def _get_weather(
+        self,
+        state: SessionState,
+        iteration: int,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        origin = _point(state.working_memory.get("origin") or arguments)
+        weather_args = {
+            "lat": origin["lat"],
+            "lon": origin["lon"],
+            "start_iso": _parse_datetime(
+                state.working_memory.get(
+                    "departure_iso",
+                    arguments["start_iso"],
+                )
+            ).isoformat(),
+            "end_iso": _parse_datetime(
+                state.working_memory.get(
+                    "deadline_iso",
+                    arguments["end_iso"],
+                )
+            ).isoformat(),
+        }
+        result = await self._invoke(
+            state,
+            iteration,
+            "get_weather_window",
+            weather_args,
+            get_weather_window,
+        )
+        windows = self._weather_override(state, result.get("windows", []))
+        max_probability = max(
+            (
+                float(window.get("precipitation_probability", 0))
+                for window in windows
+            ),
+            default=0.0,
+        )
+        state.working_memory["weather_windows"] = windows
+        state.working_memory["max_rain_probability"] = max_probability
+        state.working_memory["prioritize_covered"] = (
+            max_probability >= RAIN_PRIORITY_THRESHOLD
+        )
+        if state.working_memory["prioritize_covered"]:
+            for category, candidates in state.working_memory.get(
+                "candidate_pois", {}
+            ).items():
+                state.working_memory["candidate_pois"][category] = sorted(
+                    candidates,
+                    key=lambda candidate: (
+                        candidate.get("exposure") != "covered",
+                        float(candidate.get("distance_m", 0)),
+                    ),
+                )
+        return {
+            **result,
+            "windows": windows,
+            "max_precipitation_probability": max_probability,
+            "covered_poi_priority": state.working_memory["prioritize_covered"],
+        }
+
+    def _coordinates_for_matrix(self, state: SessionState) -> list[dict[str, float]]:
+        origin = _point(state.working_memory["origin"])
+        coordinates = [origin]
+        seen: set[str] = set()
+        for candidate in _candidate_list(state):
+            poi_id = candidate["poi_id"]
+            if poi_id not in seen:
+                coordinates.append(
+                    {"lat": float(candidate["lat"]), "lon": float(candidate["lon"])}
+                )
+                seen.add(poi_id)
+        return coordinates
+
+    def _apply_traffic_delay(
+        self,
+        state: SessionState,
+        matrix: list[list[float | None]],
+        candidates: Sequence[dict[str, Any]],
+    ) -> list[list[float | None]]:
+        memory = state.working_memory
+        if memory.get("purpose") != "disruption" or memory.get(
+            "disruption_type"
+        ) != "traffic_delay":
+            return matrix
+
+        plan = memory["previous_plan"]
+        candidate_indices = {
+            candidate["poi_id"]: index
+            for index, candidate in enumerate(candidates, start=1)
+        }
+        route_indices = [0]
+        for stop in plan.stops:
+            if stop.poi.poi_id in candidate_indices:
+                route_indices.append(candidate_indices[stop.poi.poi_id])
+        route_indices.append(0)
+        bottleneck: tuple[int, int] | None = None
+        longest_duration = -1.0
+        for source, destination in zip(route_indices, route_indices[1:]):
+            duration = matrix[source][destination]
+            if duration is not None and duration > longest_duration:
+                bottleneck = (source, destination)
+                longest_duration = duration
+        if bottleneck is not None:
+            source, destination = bottleneck
+            matrix[source][destination] = (
+                float(matrix[source][destination])
+                + float(memory.get("traffic_delay_minutes", DEFAULT_TRAFFIC_DELAY_MINUTES))
+            )
+            memory["traffic_bottleneck_edge"] = [source, destination]
+        return matrix
+
+    async def _get_matrix(
+        self,
+        state: SessionState,
+        iteration: int,
+        arguments: dict[str, Any],
+    ) -> list[list[float | None]]:
+        candidates = _candidate_list(state)
+        coordinates = (
+            self._coordinates_for_matrix(state)
+            if state.working_memory.get("origin") is not None
+            else [_point(value) for value in arguments["coordinates"]]
+        )
+        multiplier = float(
+            state.working_memory.get(
+                "traffic_multiplier",
+                arguments.get("traffic_multiplier", 1.0),
+            )
+        )
+        matrix_args = {
+            "coordinates": coordinates,
+            "traffic_multiplier": multiplier,
+            "blocked_edges": arguments.get("blocked_edges"),
+        }
+        matrix = await self._invoke(
+            state,
+            iteration,
+            "get_travel_matrix",
+            matrix_args,
+            get_travel_matrix,
+        )
+        matrix = self._apply_traffic_delay(state, matrix, candidates)
+        state.working_memory["travel_matrix"] = matrix
+        state.working_memory["matrix_poi_ids"] = [
+            candidate["poi_id"] for candidate in candidates
+        ]
+        state.working_memory["matrix_traffic_multiplier"] = multiplier
+        return matrix
+
+    def _solver_arguments(
+        self,
+        state: SessionState,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        memory = state.working_memory
+        return {
+            "origin": _dump(memory.get("origin", arguments["origin"])),
+            "errands": _dump(memory.get("errands", arguments["errands"])),
+            "candidate_pois": _candidate_list(state)
+            or arguments.get("candidate_pois", []),
+            "travel_matrix": memory.get("travel_matrix")
+            or arguments["travel_matrix"],
+            "weather_windows": _weather_windows(state)
+            or arguments.get("weather_windows", []),
+            "departure_iso": _dump(
+                memory.get("departure_iso", arguments["departure_iso"])
+            ),
+            "deadline_iso": _dump(
+                memory.get("deadline_iso", arguments["deadline_iso"])
+            ),
+            "travel_mode": memory.get(
+                "travel_mode",
+                arguments.get("travel_mode", "bike"),
+            ),
+        }
+
+    async def _call_solver(
+        self,
+        state: SessionState,
+        iteration: int,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        memory = state.working_memory
+        if not memory.get("weather_windows"):
+            await self._get_weather(
+                state,
+                iteration,
+                {
+                    "start_iso": _dump(memory["departure_iso"]),
+                    "end_iso": _dump(memory["deadline_iso"]),
+                },
+            )
+        if not _candidate_list(state) and arguments.get("candidate_pois"):
+            for value in arguments["candidate_pois"]:
+                candidate = _mapping(value)
+                category = _category(str(candidate["category"]))
+                memory.setdefault("candidate_pois", {}).setdefault(
+                    category, []
+                ).append(candidate)
+
+        candidates = _candidate_list(state)
+        candidate_ids = [candidate["poi_id"] for candidate in candidates]
+        multiplier = float(memory.get("traffic_multiplier", 1.0))
+        if (
+            memory.get("travel_matrix") is None
+            or memory.get("matrix_poi_ids") != candidate_ids
+            or memory.get("matrix_traffic_multiplier") != multiplier
+        ):
+            await self._get_matrix(
+                state,
+                iteration,
+                {"coordinates": self._coordinates_for_matrix(state)},
+            )
+
+        arguments = self._solver_arguments(state, arguments)
+        state.plan = None
+        result = await self._invoke(
+            state,
+            iteration,
+            "verify_and_solve_itinerary",
+            arguments,
+            verify_and_solve_itinerary,
+        )
+        if result["status"] == "INFEASIBLE":
+            state.working_memory["solver_conflicts"] = (
+                state.working_memory.get("solver_conflicts", 0) + 1
+            )
+            reason = result.get("failure_reason", "")
+            bottleneck = result.get("bottleneck_stop") or {}
+            if "close" in reason.lower():
+                category = _category(str(bottleneck.get("category", "")))
+                if category:
+                    state.working_memory["expand_radius_category"] = category
+                    state.working_memory["recovery_action"] = (
+                        f"expand {category} search after a solver conflict"
+                    )
+            else:
+                state.working_memory["recovery_action"] = (
+                    "search closer corridor branches before dropping optional errands"
+                )
+                category = _category(str(bottleneck.get("category", "")))
+                if category:
+                    state.working_memory["expand_radius_category"] = category
+                if (
+                    state.working_memory["solver_conflicts"] >= 2
+                    and not state.working_memory.get("dropped_errands")
+                ):
+                    optional_errands = [
+                        errand
+                        for errand in state.working_memory.get("errands", [])
+                        if errand.get("optional", False)
+                    ]
+                    if optional_errands:
+                        dropped = min(
+                            optional_errands,
+                            key=lambda errand: int(errand.get("priority", 0)),
+                        )
+                        state.working_memory["errands"] = [
+                            errand
+                            for errand in state.working_memory["errands"]
+                            if errand["item_id"] != dropped["item_id"]
+                        ]
+                        state.working_memory.setdefault("dropped_errands", []).append(
+                            dropped
+                        )
+                        state.working_memory["healed"] = True
+                        state.working_memory["recovery_action"] = (
+                            f"dropped lowest-priority optional errand "
+                            f"{dropped['item_id']} and re-solving"
+                        )
+                        retry_arguments = self._solver_arguments(
+                            state,
+                            arguments,
+                        )
+                        result = await self._invoke(
+                            state,
+                            iteration,
+                            "verify_and_solve_itinerary",
+                            retry_arguments,
+                            verify_and_solve_itinerary,
+                        )
+
+        state.working_memory["last_solver_result"] = {
+            "status": result.get("status"),
+            "failure_reason": result.get("failure_reason"),
+            "bottleneck_stop": result.get("bottleneck_stop"),
+            "total_mins": result.get("total_mins"),
+        }
+        state.working_memory["solver_result"] = result
+        if result.get("status") == "FEASIBLE":
+            await self._ensure_geometry(state, iteration, result)
+            self._build_plan(state)
+        return result
+
+    def _route_coordinates(self, state: SessionState) -> list[dict[str, float]]:
+        origin = _point(state.working_memory["origin"])
+        solver_result = state.working_memory["solver_result"]
+        coordinates = [origin]
+        for stop in solver_result.get("ordered_stops", []):
+            coordinates.append(_point(stop["poi"]))
+        coordinates.append(origin)
+        return coordinates
+
+    def _coordinate_key(
+        self,
+        coordinates: Sequence[Mapping[str, float]],
+    ) -> tuple[tuple[float, float], ...]:
+        return tuple(
+            (float(coordinate["lat"]), float(coordinate["lon"]))
+            for coordinate in coordinates
+        )
+
+    async def _ensure_geometry(
+        self,
+        state: SessionState,
+        iteration: int,
+        result: dict[str, Any],
+    ) -> None:
+        coordinates = self._route_coordinates(state)
+        if (
+            state.working_memory.get("route_geometry") is not None
+            and state.working_memory.get("route_geometry_coordinates")
+            == self._coordinate_key(coordinates)
+        ):
+            return
+        if not result.get("ordered_stops"):
+            state.working_memory["route_geometry"] = {
+                "type": "LineString",
+                "coordinates": [],
+            }
+            state.working_memory["route_geometry_coordinates"] = self._coordinate_key(
+                coordinates
+            )
+            return
+        geometry = await self._invoke(
+            state,
+            iteration,
+            "fetch_route_geometry",
+            {"ordered_coordinates": coordinates},
+            fetch_route_geometry,
+        )
+        state.working_memory["route_geometry"] = geometry
+        state.working_memory["route_geometry_coordinates"] = self._coordinate_key(
+            coordinates
+        )
+
+    def _build_plan(self, state: SessionState) -> ItineraryPlan:
+        memory = state.working_memory
+        result = memory["solver_result"]
+        dropped = [
+            ErrandItem.model_validate(errand)
+            for errand in memory.get("dropped_errands", [])
+        ]
+        if result.get("status") != "FEASIBLE":
+            state.plan = ItineraryPlan(
+                status="INFEASIBLE",
+                total_duration_minutes=0,
+                dropped_items=dropped,
+                advisory=result.get("failure_reason"),
+                origin=memory.get("origin"),
+                departure_iso=memory.get("departure_iso"),
+                deadline_iso=memory.get("deadline_iso"),
+                errands=[
+                    ErrandItem.model_validate(errand)
+                    for errand in memory.get("errands", [])
+                ],
+                travel_mode=memory.get("travel_mode", "bike"),
+            )
+            return state.plan
+
+        if dropped:
+            status = "DEGRADED - 1 DROPPED"
+        elif memory.get("healed"):
+            status = "SELF-HEALED"
+        else:
+            status = "VERIFIED OPTIMAL"
+
+        stops = [
+            ScheduledStop(
+                errand=ErrandItem.model_validate(stop["errand"]),
+                poi=POICandidate.model_validate(stop["poi"]),
+                arrival_iso=_parse_datetime(stop["arrival_iso"]),
+                departure_iso=_parse_datetime(stop["departure_iso"]),
+                travel_time_minutes=float(stop["travel_time_minutes"]),
+            )
+            for stop in result["ordered_stops"]
+        ]
+        rain_probability = float(result.get("max_rain_prob", 0))
+        advisory = None
+        if rain_probability >= RAIN_PRIORITY_THRESHOLD:
+            advisory = (
+                f"Rain probability peaks at {rain_probability:.0f}%; "
+                "covered locations were prioritized."
+            )
+        state.plan = ItineraryPlan(
+            status=status,
+            stops=stops,
+            total_duration_minutes=float(result["total_mins"]),
+            route_geometry=memory.get("route_geometry"),
+            dropped_items=dropped,
+            advisory=advisory,
+            origin=memory.get("origin"),
+            departure_iso=memory.get("departure_iso"),
+            deadline_iso=memory.get("deadline_iso"),
+            errands=[
+                ErrandItem.model_validate(errand)
+                for errand in memory.get("errands", [])
+            ],
+            travel_mode=memory.get("travel_mode", "bike"),
+        )
+        return state.plan
+
+    async def _execute_tool(
+        self,
+        state: SessionState,
+        iteration: int,
+        name: str,
+        arguments: dict[str, Any],
+    ) -> Any:
+        if name == "geocode_location":
+            result = await self._invoke(
+                state, iteration, name, arguments, geocode_location
+            )
+            if "lat" in result and "lon" in result:
+                state.working_memory["origin"] = {
+                    "lat": result["lat"],
+                    "lon": result["lon"],
+                }
+            return result
+        if name == "search_pois":
+            return await self._search(state, iteration, arguments)
+        if name == "get_weather_window":
+            return await self._get_weather(state, iteration, arguments)
+        if name == "get_travel_matrix":
+            return await self._get_matrix(state, iteration, arguments)
+        if name == "verify_and_solve_itinerary":
+            solver_arguments = self._solver_arguments(state, arguments)
+            return await self._call_solver(state, iteration, solver_arguments)
+        if name == "fetch_route_geometry":
+            coordinates = arguments["ordered_coordinates"]
+            geometry = state.working_memory.get("route_geometry")
+            if (
+                geometry is not None
+                and state.working_memory.get("route_geometry_coordinates")
+                == self._coordinate_key(coordinates)
+            ):
+                self._append_trace(
+                    state,
+                    iteration,
+                    "TOOL_CALL",
+                    "Reused route geometry already fetched for these coordinates.",
+                    0.0,
+                    name,
+                    arguments,
+                )
+                self._append_trace(
+                    state,
+                    iteration,
+                    "OBSERVE",
+                    "Observed the cached GeoJSON route geometry.",
+                    0.0,
+                    name,
+                    tool_result_summary="route geometry received from session memory",
+                )
+                return geometry
+            result = await self._invoke(
+                state, iteration, name, arguments, fetch_route_geometry
+            )
+            state.working_memory["route_geometry"] = result
+            state.working_memory["route_geometry_coordinates"] = (
+                self._coordinate_key(coordinates)
+            )
+            if state.working_memory.get("solver_result", {}).get("status") == "FEASIBLE":
+                self._build_plan(state)
+            return result
+        raise ValueError(f"Unknown tool requested by model: {name}")
+
+    async def run(self, state: SessionState, task: str) -> SessionState:
+        state.contents.append(
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        text=(
+                            f"{task}\n\nWorking memory:\n"
+                            f"{json.dumps(_summary_data(state), ensure_ascii=True)}"
+                        )
+                    )
+                ],
+            )
+        )
+
+        for iteration in range(1, self.max_iterations + 1):
+            state.iteration = iteration
+            if iteration > 1:
+                state.contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part(
+                                text=(
+                                    "Current working memory:\n"
+                                    f"{json.dumps(_summary_data(state), ensure_ascii=True)}"
+                                )
+                            )
+                        ],
+                    )
+                )
+            started = time.perf_counter()
+            response = await self.client.aio.models.generate_content(
+                model=self.model_name,
+                contents=state.contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_INSTRUCTIONS,
+                    tools=GENAI_TOOLS,
+                ),
+            )
+            model_latency = (time.perf_counter() - started) * 1000
+            self._append_trace(
+                state,
+                iteration,
+                "THINK",
+                "Reviewed the current planning state and selected the next action.",
+                model_latency,
+            )
+            candidate_content = (
+                response.candidates[0].content
+                if response.candidates
+                else None
+            )
+            if candidate_content is not None:
+                state.contents.append(candidate_content)
+
+            function_calls = response.function_calls or []
+            if not function_calls:
+                rationale = response.text or ""
+                self._append_trace(
+                    state,
+                    iteration,
+                    "REFLECT",
+                    "Reviewed the model response against the verified plan state.",
+                    0.0,
+                    tool_result_summary=rationale[:240] or "No response text.",
+                )
+                if state.plan is not None:
+                    state.final_rationale = rationale
+                    self._append_trace(
+                        state,
+                        iteration,
+                        "FINALIZE",
+                        "Finalized the verified itinerary and recorded its recovery rationale.",
+                        0.0,
+                    )
+                    return state
+                state.contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part(
+                                text=(
+                                    "Continue using the declared tools. A verified "
+                                    "solver result and route geometry are required "
+                                    "before finalizing."
+                                )
+                            )
+                        ],
+                    )
+                )
+                continue
+
+            for function_call in function_calls:
+                function_name = function_call.name
+                if not function_name:
+                    raise ValueError("The model returned a function call without a name.")
+                function_arguments = dict(function_call.args or {})
+                result = await self._execute_tool(
+                    state,
+                    iteration,
+                    function_name,
+                    function_arguments,
+                )
+                state.contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_function_response(
+                                name=function_name,
+                                response={"result": _dump(result)},
+                                id=function_call.id,
+                            )
+                        ],
+                    )
+                )
+            self._append_trace(
+                state,
+                iteration,
+                "REFLECT",
+                "Updated working memory from the completed tool calls.",
+                0.0,
+                tool_result_summary=_summary_data(state).__repr__()[:240],
+            )
+            if state.plan is not None:
+                continue
+
+        if (
+            state.plan is None
+            and state.working_memory.get("solver_result") is not None
+        ):
+            self._build_plan(state)
+        if state.plan is None:
+            raise RuntimeError(
+                f"Agent did not produce a verified itinerary within "
+                f"{self.max_iterations} iterations."
+            )
+        self._append_trace(
+            state,
+            self.max_iterations,
+            "FINALIZE",
+            "Finalized the verified itinerary at the iteration limit.",
+            0.0,
+        )
+        return state
+
+
+def _new_state(
+    purpose: str,
+    origin: Any,
+    errands: Sequence[Any],
+    departure_iso: Any,
+    deadline_iso: Any,
+    travel_mode: str,
+) -> SessionState:
+    state = SessionState()
+    state.working_memory.update(
+        {
+            "purpose": purpose,
+            "origin": _point(origin),
+            "errands": [_mapping(errand) for errand in errands],
+            "departure_iso": _parse_datetime(departure_iso),
+            "deadline_iso": _parse_datetime(deadline_iso),
+            "travel_mode": travel_mode,
+            "candidate_pois": {},
+            "closed_poi_ids": set(),
+            "dropped_errands": [],
+        }
+    )
+    SESSIONS[state.session_id] = state
+    return state
+
+
+def _task_for_plan(state: SessionState) -> str:
+    memory = state.working_memory
+    return (
+        "Create a verified errand itinerary. Search POIs for every errand "
+        "category, inspect weather for the full schedule, fetch the travel "
+        "matrix for the origin and candidate POIs, solve the constraints, and "
+        "fetch route geometry before finalizing. Use the exact values in this "
+        f"request: {json.dumps(_summary_data(state), ensure_ascii=True)}"
+    )
+
+
+async def run_initial_plan(req: PlanRequest) -> PlanResponse:
+    state = _new_state(
+        "initial_plan",
+        req.origin,
+        req.errands,
+        req.start_time,
+        req.end_time,
+        req.travel_mode,
+    )
+    runner = ReActAgentRunner()
+    await runner.run(state, _task_for_plan(state))
+    if state.plan is None:
+        raise RuntimeError("The agent completed without a plan.")
+    return PlanResponse(plan=state.plan, trace=state.trace)
+
+
+def _recovery_inputs(req: DisruptRequest) -> tuple[Any, list[Any], datetime, datetime, str]:
+    previous_plan = req.plan
+    origin = req.origin or previous_plan.origin
+    if origin is None:
+        raise ValueError(
+            "An origin is required for recovery; supply it in the request or saved plan."
+        )
+
+    errands = req.errands or previous_plan.errands
+    if not errands:
+        errands = list({stop.errand.item_id: stop.errand for stop in previous_plan.stops}.values())
+    departure = req.departure_iso or previous_plan.departure_iso
+    if departure is None and previous_plan.stops:
+        first_stop = min(previous_plan.stops, key=lambda stop: stop.arrival_iso)
+        departure = first_stop.arrival_iso - timedelta(
+            minutes=first_stop.travel_time_minutes
+        )
+    if departure is None:
+        raise ValueError(
+            "A departure time is required for recovery; supply it in the request or saved plan."
+        )
+
+    deadline = req.deadline_iso or previous_plan.deadline_iso
+    if deadline is None:
+        raise ValueError(
+            "A deadline is required for recovery; supply it in the request or saved plan."
+        )
+    return (
+        origin,
+        list(errands),
+        _parse_datetime(departure),
+        _parse_datetime(deadline),
+        req.travel_mode or previous_plan.travel_mode,
+    )
+
+
+def _candidate_from_stop(stop: ScheduledStop) -> dict[str, Any]:
+    return stop.poi.model_dump(mode="json")
+
+
+def _seed_recovery_candidates(state: SessionState, req: DisruptRequest) -> None:
+    previous_plan = req.plan
+    closed_poi_id = req.poi_id
+    if req.disruption_type == "store_closed" and closed_poi_id is None:
+        departure = _parse_datetime(state.working_memory["departure_iso"])
+        upcoming = [
+            stop for stop in previous_plan.stops
+            if _parse_datetime(stop.arrival_iso) >= departure
+        ]
+        selected = min(
+            upcoming or previous_plan.stops,
+            key=lambda stop: stop.arrival_iso,
+            default=None,
+        )
+        if selected is not None:
+            closed_poi_id = selected.poi.poi_id
+    state.working_memory["closed_poi_ids"] = (
+        {closed_poi_id} if closed_poi_id else set()
+    )
+
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for stop in previous_plan.stops:
+        candidate = _candidate_from_stop(stop)
+        if candidate["poi_id"] == closed_poi_id:
+            candidate["closed_override"] = True
+        else:
+            groups.setdefault(_category(candidate["category"]), []).append(candidate)
+    state.working_memory["candidate_pois"] = groups
+
+    if req.disruption_type == "rain_surge":
+        state.working_memory["rain_surge_at"] = (
+            _parse_datetime(state.working_memory["departure_iso"])
+            + timedelta(minutes=RAIN_SURGE_DURATION_MINUTES)
+        )
+        state.working_memory["rain_surge_probability"] = RAIN_SURGE_PROBABILITY
+    elif req.disruption_type == "traffic_delay":
+        state.working_memory["traffic_multiplier"] = DEFAULT_TRAFFIC_MULTIPLIER
+        state.working_memory["traffic_delay_minutes"] = (
+            DEFAULT_TRAFFIC_DELAY_MINUTES
+        )
+
+
+def _diff_summary(
+    previous_plan: ItineraryPlan,
+    updated_plan: ItineraryPlan,
+) -> DiffSummary:
+    previous_by_item = {
+        stop.errand.item_id: stop.poi.poi_id for stop in previous_plan.stops
+    }
+    updated_by_item = {
+        stop.errand.item_id: stop.poi.poi_id for stop in updated_plan.stops
+    }
+    previous_pois = set(previous_by_item.values())
+    updated_pois = set(updated_by_item.values())
+    added = sorted(updated_pois - previous_pois)
+    removed = sorted(previous_pois - updated_pois)
+    changed = sorted(
+        f"{item_id}: {old_poi} -> {updated_by_item[item_id]}"
+        for item_id, old_poi in previous_by_item.items()
+        if item_id in updated_by_item and updated_by_item[item_id] != old_poi
+    )
+    summary = (
+        f"Added {len(added)} stop(s), removed {len(removed)} stop(s), "
+        f"and changed {len(changed)} errand assignment(s)."
+    )
+    return DiffSummary(
+        added_stops=added,
+        removed_stops=removed,
+        changed_stops=changed,
+        summary=summary,
+    )
+
+
+async def run_disruption_recovery(req: DisruptRequest) -> DisruptResponse:
+    origin, errands, departure, deadline, travel_mode = _recovery_inputs(req)
+    state = _new_state(
+        "disruption",
+        origin,
+        errands,
+        departure,
+        deadline,
+        travel_mode,
+    )
+    state.working_memory["previous_plan"] = req.plan
+    state.working_memory["disruption_type"] = req.disruption_type
+    state.working_memory["healed"] = True
+    _seed_recovery_candidates(state, req)
+    runner = ReActAgentRunner()
+    task = (
+        f"Recover the itinerary after the {req.disruption_type} disruption. "
+        "Preserve every required errand, search alternatives, update weather "
+        "or traffic data for this disruption, re-solve all constraints, and "
+        "fetch route geometry before finalizing. "
+        f"Previous plan: {json.dumps(_dump(req.plan), ensure_ascii=True)}. "
+        f"Working memory: {json.dumps(_summary_data(state), ensure_ascii=True)}"
+    )
+    await runner.run(state, task)
+    if state.plan is None:
+        raise RuntimeError("The recovery agent completed without an updated plan.")
+
+    rationale = state.final_rationale.strip()
+    if not rationale:
+        rationale = str(
+            state.working_memory.get("recovery_action")
+            or "Re-verified the itinerary against the disruption."
+        )
+    return DisruptResponse(
+        previous_plan=req.plan,
+        updated_plan=state.plan,
+        recovery_trace=state.trace,
+        diff_summary=_diff_summary(req.plan, state.plan),
+        agent_rationale=rationale,
+    )
