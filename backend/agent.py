@@ -75,8 +75,10 @@ TracePhase = Literal["THINK", "TOOL_CALL", "OBSERVE", "REFLECT", "FINALIZE"]
 PoiCategory = Literal[
     "pharmacy",
     "supermarket",
+    "grocery",
     "post_office",
     "courier",
+    "parcel",
     "bank",
     "atm",
     "bakery",
@@ -108,8 +110,10 @@ search expanded-radius alternatives for that category. At precipitation
 probability of 40% or greater, investigate covered places first. On constraint
 conflict, search closer corridor alternatives first; if still infeasible, drop
 the lowest-priority optional errand and re-run the solver. Never drop a required
-errand. Fetch route GeoJSON with fetch_route_geometry before finalizing a
-feasible itinerary. Explain actions with concise rationale, not hidden
+errand. Allow the solver to omit an optional errand when its category has no
+open candidates or no feasible stop. Fetch route GeoJSON with
+fetch_route_geometry before finalizing a feasible itinerary. Explain actions
+with concise rationale, not hidden
 reasoning. Batch independent function calls in one turn instead of making one
 tool call per iteration. For initial planning with an origin_query, Turn 1 must
 call only geocode_location. Turn 2 must call search_pois once for every unique
@@ -422,6 +426,7 @@ def _summary(result: Any) -> str:
             result_ids = (
                 result.get("candidate_ids")
                 or result.get("ordered_poi_ids")
+                or result.get("dropped_errand_ids")
                 or ordered_poi_ids
                 or [
                     result[key]
@@ -1127,6 +1132,22 @@ class ReActAgentRunner:
     def _build_plan(self, state: SessionState) -> ItineraryPlan:
         memory = state.working_memory
         result = memory["solver_result"]
+        known_dropped = {
+            errand.get("item_id")
+            for errand in memory.get("dropped_errands", [])
+        }
+        for value in result.get("dropped_errands", []):
+            errand = _mapping(value)
+            if errand.get("item_id") not in known_dropped:
+                memory.setdefault("dropped_errands", []).append(errand)
+                known_dropped.add(errand.get("item_id"))
+        if known_dropped:
+            memory["errands"] = [
+                errand
+                for errand in memory.get("errands", [])
+                if errand.get("item_id") not in known_dropped
+            ]
+            memory["healed"] = True
         dropped = [
             ErrandItem.model_validate(errand)
             for errand in memory.get("dropped_errands", [])
@@ -1266,6 +1287,10 @@ class ReActAgentRunner:
                 "candidate_ids": [
                     candidate["poi_id"] for candidate in _candidate_list(state)
                 ],
+                "dropped_errand_ids": [
+                    errand.get("item_id")
+                    for errand in result.get("dropped_errands", [])
+                ],
                 "ordered_poi_ids": ordered_poi_ids,
                 "total_mins": result.get("total_mins"),
                 "return_leg_mins": result.get("return_leg_mins"),
@@ -1285,6 +1310,21 @@ class ReActAgentRunner:
                     "status": "blocked",
                     "route_id": route_id,
                     "reason": "A feasible solver result is required before routing.",
+                }
+            if not solver_result.get("ordered_stops"):
+                geometry = {"type": "LineString", "coordinates": []}
+                state.working_memory["route_geometry"] = geometry
+                state.working_memory["route_geometry_coordinates"] = (
+                    self._coordinate_key([])
+                )
+                self._build_plan(state)
+                return {
+                    "tool_id": name,
+                    "status": "ok",
+                    "route_id": route_id,
+                    "ordered_poi_ids": [],
+                    "geometry_type": "LineString",
+                    "coordinate_count": 0,
                 }
             coordinates = self._route_coordinates(state)
             geometry_arguments = {"ordered_coordinates": coordinates}
@@ -1350,6 +1390,118 @@ class ReActAgentRunner:
             }
         raise ValueError(f"Unknown tool requested by model: {name}")
 
+    def _tool_call_cache_key(
+        self,
+        state: SessionState,
+        name: str,
+        arguments: dict[str, Any],
+    ) -> str:
+        memory = state.working_memory
+        context: dict[str, Any] = {}
+        if name == "search_pois":
+            category = _category(str(arguments.get("category", "")))
+            context = {
+                "radius_meters": arguments.get(
+                    "radius_meters",
+                    memory.get("next_search_radius_by_category", {}).get(
+                        category,
+                        memory.get("radius_by_category", {}).get(
+                            category,
+                            DEFAULT_SEARCH_RADIUS_METERS,
+                        ),
+                    ),
+                ),
+                "closed_poi_ids": sorted(memory.get("closed_poi_ids", set())),
+            }
+        elif name == "get_weather_window":
+            context = {"rain_surge_at": memory.get("rain_surge_at")}
+        elif name == "get_travel_matrix":
+            context = {
+                "candidate_ids": [
+                    candidate["poi_id"] for candidate in _candidate_list(state)
+                ],
+                "traffic_multiplier": memory.get("traffic_multiplier", 1.0),
+            }
+        elif name == "verify_and_solve_itinerary":
+            context = {
+                "errands": memory.get("errands", []),
+                "candidate_ids": [
+                    candidate["poi_id"] for candidate in _candidate_list(state)
+                ],
+                "matrix_poi_ids": memory.get("matrix_poi_ids", []),
+                "max_rain_probability": memory.get("max_rain_probability", 0.0),
+            }
+        elif name == "fetch_route_geometry":
+            context = {
+                "ordered_poi_ids": [
+                    stop["poi"]["poi_id"]
+                    for stop in memory.get("solver_result", {}).get(
+                        "ordered_stops", []
+                    )
+                ]
+            }
+        return json.dumps(
+            {
+                "name": name,
+                "arguments": _dump(arguments),
+                "context": _dump(context),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+
+    async def _execute_tool_once(
+        self,
+        state: SessionState,
+        iteration: int,
+        name: str,
+        arguments: dict[str, Any],
+    ) -> Any:
+        memory = state.working_memory
+        key = self._tool_call_cache_key(state, name, arguments)
+        completed = memory.setdefault("tool_call_results", {})
+        in_flight = memory.setdefault("tool_call_tasks", {})
+        if key in completed:
+            result = completed[key]
+            self._append_trace(
+                state,
+                iteration,
+                "REFLECT",
+                f"Reused the result of the repeated {name} call.",
+                tool_name=name,
+                tool_args=arguments,
+                tool_result_summary=f"status=duplicate_reused; {_summary(result)}",
+            )
+            return result
+
+        task = in_flight.get(key)
+        coalesced = task is not None
+        if task is None:
+            task = asyncio.create_task(
+                self._execute_tool(state, iteration, name, arguments)
+            )
+            in_flight[key] = task
+        try:
+            result = await task
+            completed[key] = result
+            if coalesced:
+                self._append_trace(
+                    state,
+                    iteration,
+                    "REFLECT",
+                    f"Coalesced the duplicate {name} call.",
+                    tool_name=name,
+                    tool_args=arguments,
+                    tool_result_summary=(
+                        f"status=duplicate_reused; {_summary(result)}"
+                    ),
+                )
+            return result
+        finally:
+            if in_flight.get(key) is task:
+                del in_flight[key]
+
     def _set_fallback_infeasible(
         self,
         state: SessionState,
@@ -1414,7 +1566,7 @@ class ReActAgentRunner:
         if state.plan is None and memory.get("origin") is None:
             origin_query = memory.get("origin_query")
             if origin_query:
-                result = await self._execute_tool(
+                result = await self._execute_tool_once(
                     state,
                     iteration,
                     "geocode_location",
@@ -1681,7 +1833,7 @@ class ReActAgentRunner:
                 )
             tool_results = await asyncio.gather(
                 *(
-                    self._execute_tool(
+                    self._execute_tool_once(
                         state,
                         iteration,
                         function_name,
@@ -1829,8 +1981,10 @@ async def _interpret_plan_prompt(
             system_instruction=(
                 "Convert the user's route request into its starting location and "
                 "ordered errands. Do not invent errands or locations. Use only "
-                "these exact POI categories: pharmacy, supermarket, post_office, "
-                "courier, bank, atm, bakery, cafe, hardware. Preserve task names. "
+                "these exact POI categories: pharmacy, supermarket, grocery, "
+                "post_office, courier, parcel, bank, atm, bakery, cafe, hardware. "
+                "Use grocery for grocery shopping and parcel for parcel drop-offs. "
+                "Preserve task names. "
                 "Mark an errand optional only when the user explicitly makes it "
                 "optional. Set higher priority numbers for more urgent errands."
             ),

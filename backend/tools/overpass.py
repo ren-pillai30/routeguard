@@ -4,6 +4,7 @@ import asyncio
 import math
 import re
 from collections.abc import Mapping, Sequence
+from datetime import time
 from typing import Any
 
 import httpx
@@ -22,19 +23,36 @@ OVERPASS_CLIENT_TIMEOUT_SECONDS = 6.0
 OVERPASS_PRIMARY_BUDGET_SECONDS = 1.5
 OVERPASS_FALLBACK_BUDGET_SECONDS = 1.5
 
+PHARMACY_FILTERS = [
+    '["amenity"="pharmacy"]',
+    '["shop"="chemist"]',
+    '["healthcare"="pharmacy"]',
+]
+GROCERY_FILTERS = [
+    '["shop"="supermarket"]',
+    '["shop"="convenience"]',
+    '["shop"="department_store"]',
+    '["shop"="general"]',
+]
+PARCEL_FILTERS = [
+    '["office"="courier"]',
+    '["amenity"="post_office"]',
+    '["shop"="copyshop"]',
+]
+BANK_FILTERS = ['["amenity"="bank"]', '["amenity"="atm"]']
+BAKERY_CAFE_FILTERS = ['["shop"="bakery"]', '["amenity"="cafe"]']
+
 CATEGORY_FILTERS = {
-    "pharmacy": ['["amenity"="pharmacy"]'],
-    "supermarket": ['["shop"="supermarket"]'],
-    "post_office": ['["amenity"="post_office"]', '["office"="post_office"]'],
-    "courier": [
-        '["amenity"="courier"]',
-        '["office"="courier"]',
-        '["shop"="courier"]',
-    ],
-    "bank": ['["amenity"="bank"]'],
-    "atm": ['["amenity"="atm"]'],
-    "bakery": ['["shop"="bakery"]'],
-    "cafe": ['["amenity"="cafe"]'],
+    "pharmacy": PHARMACY_FILTERS,
+    "supermarket": GROCERY_FILTERS,
+    "grocery": GROCERY_FILTERS,
+    "post_office": PARCEL_FILTERS,
+    "courier": PARCEL_FILTERS,
+    "parcel": PARCEL_FILTERS,
+    "bank": BANK_FILTERS,
+    "atm": BANK_FILTERS,
+    "bakery": BAKERY_CAFE_FILTERS,
+    "cafe": BAKERY_CAFE_FILTERS,
     "hardware": ['["shop"="hardware"]'],
 }
 
@@ -94,14 +112,25 @@ def _opening_times(
     if opening_hours:
         normalized_hours = opening_hours.strip().lower()
         if normalized_hours == "24/7":
-            return "00:00", "23:59"
+            return "00:00", "22:00"
         if normalized_hours in {"off", "closed"}:
             return "00:00", "00:00"
 
         matches = list(HOURS_PATTERN.finditer(opening_hours))
         if matches:
-            return matches[0].group(1), matches[-1].group(2)
-    return DEFAULT_HOURS[category]
+            opening_time, closing_time = matches[0].group(1), matches[-1].group(2)
+            try:
+                time.fromisoformat(opening_time)
+                time.fromisoformat(closing_time)
+            except ValueError:
+                pass
+            else:
+                return opening_time, closing_time
+    default_opening_time = DEFAULT_HOURS.get(
+        category,
+        ("08:00", "22:00"),
+    )[0]
+    return default_opening_time, "22:00"
 
 
 def _exposure(tags: Mapping[str, Any]) -> str:
@@ -124,6 +153,61 @@ def _exposure(tags: Mapping[str, Any]) -> str:
     return "covered"
 
 
+def _candidates_from_elements(
+    elements: Sequence[Any],
+    lat: float,
+    lon: float,
+    category: str,
+    excluded_ids: set[str],
+) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for element in elements:
+        if not isinstance(element, Mapping):
+            continue
+        poi_id = f"{element.get('type')}/{element.get('id')}"
+        if (
+            poi_id in excluded_ids
+            or str(element.get("id")) in excluded_ids
+            or poi_id in seen
+        ):
+            continue
+
+        coordinates = _coordinates(element)
+        if coordinates is None:
+            continue
+
+        tags = element.get("tags", {})
+        if not isinstance(tags, Mapping):
+            tags = {}
+        opening_hours = tags.get("opening_hours")
+        open_time, close_time = _opening_times(
+            str(opening_hours) if opening_hours is not None else None,
+            category,
+        )
+        name = tags.get("name") or tags.get("brand") or category.replace(
+            "_", " "
+        ).title()
+        candidates.append(
+            {
+                "poi_id": poi_id,
+                "name": name,
+                "category": category,
+                "lat": coordinates[0],
+                "lon": coordinates[1],
+                "distance_m": _distance_meters(lat, lon, *coordinates),
+                "open_time": open_time,
+                "close_time": close_time,
+                "exposure": _exposure(tags),
+                "closed_override": False,
+            }
+        )
+        seen.add(poi_id)
+
+    candidates.sort(key=lambda candidate: candidate["distance_m"])
+    return candidates
+
+
 async def search_pois(
     lat: float,
     lon: float,
@@ -133,6 +217,18 @@ async def search_pois(
 ) -> dict[str, Any]:
     normalized_category = _normalize_category(category)
     filters = CATEGORY_FILTERS.get(normalized_category)
+    is_generic_category = filters is None
+    if is_generic_category:
+        if not re.fullmatch(r"[a-z0-9_-]+", normalized_category):
+            return {
+                "candidates": [],
+                "hint": "No supported point-of-interest category was requested.",
+            }
+        filters = [
+            f'["amenity"~"{normalized_category}",i]',
+            f'["shop"~"{normalized_category}",i]',
+            f'["office"~"{normalized_category}",i]',
+        ]
     if not filters:
         return {
             "candidates": [],
@@ -154,83 +250,78 @@ async def search_pois(
     if cached is not None:
         return cached
 
-    selectors = "\n".join(
-        f'{element_type}(around:{radius_meters},{lat},{lon}){tag_filter};'
-        for element_type in ("node", "way")
-        for tag_filter in filters
-    )
-    query = f"[out:json][timeout:4];({selectors});out center 8;"
+    radii = [radius_meters]
+    if is_generic_category and radius_meters < 3500:
+        radii.append(3500)
 
+    candidates: list[dict[str, Any]] = []
+    service_available = False
     try:
         async with httpx.AsyncClient(
             timeout=OVERPASS_CLIENT_TIMEOUT_SECONDS
         ) as client:
-            elements = None
-            for index, endpoint in enumerate(OVERPASS_ENDPOINTS):
-                budget = (
-                    OVERPASS_PRIMARY_BUDGET_SECONDS
-                    if index == 0
-                    else OVERPASS_FALLBACK_BUDGET_SECONDS
+            for search_radius in radii:
+                selectors = "\n".join(
+                    f'{element_type}(around:{search_radius},{lat},{lon}){tag_filter};'
+                    for element_type in ("node", "way")
+                    for tag_filter in filters
                 )
-                try:
-                    response = await asyncio.wait_for(
-                        client.post(endpoint, data={"data": query}),
-                        timeout=budget,
+                query = (
+                    f"[out:json][timeout:4];({selectors});out center 8;"
+                )
+                elements = None
+                for index, endpoint in enumerate(OVERPASS_ENDPOINTS):
+                    budget = (
+                        OVERPASS_PRIMARY_BUDGET_SECONDS
+                        if index == 0
+                        else OVERPASS_FALLBACK_BUDGET_SECONDS
                     )
-                    payload = parse_json_response(response, "Overpass")
-                    if not isinstance(payload, dict) or not isinstance(
-                        payload.get("elements"), list
-                    ):
+                    try:
+                        response = await asyncio.wait_for(
+                            client.post(endpoint, data={"data": query}),
+                            timeout=budget,
+                        )
+                        payload = parse_json_response(response, "Overpass")
+                        if not isinstance(payload, dict) or not isinstance(
+                            payload.get("elements"), list
+                        ):
+                            continue
+                        elements = payload["elements"]
+                        break
+                    except (httpx.HTTPError, asyncio.TimeoutError, RuntimeError):
                         continue
-                    elements = payload["elements"]
+                if elements is None:
                     break
-                except (httpx.HTTPError, asyncio.TimeoutError, RuntimeError):
-                    continue
+                service_available = True
+                radius_candidates = _candidates_from_elements(
+                    elements,
+                    lat,
+                    lon,
+                    normalized_category,
+                    excluded_ids,
+                )
+                combined = {candidate["poi_id"]: candidate for candidate in candidates}
+                combined.update(
+                    {
+                        candidate["poi_id"]: candidate
+                        for candidate in radius_candidates
+                    }
+                )
+                candidates = sorted(
+                    combined.values(),
+                    key=lambda candidate: candidate["distance_m"],
+                )
+                if len(candidates) >= 2:
+                    break
     except httpx.HTTPError:
-        elements = None
+        service_available = False
 
-    if elements is None:
+    if not service_available:
         return {
             "candidates": [],
             "hint": "The point-of-interest service could not be reached.",
         }
 
-    candidates: list[dict[str, Any]] = []
-    for element in elements:
-        if not isinstance(element, Mapping):
-            continue
-        poi_id = f"{element.get('type')}/{element.get('id')}"
-        if poi_id in excluded_ids or str(element.get("id")) in excluded_ids:
-            continue
-
-        coordinates = _coordinates(element)
-        if coordinates is None:
-            continue
-
-        tags = element.get("tags", {})
-        open_time, close_time = _opening_times(
-            tags.get("opening_hours"),
-            normalized_category,
-        )
-        name = tags.get("name") or tags.get("brand") or normalized_category.replace(
-            "_", " "
-        ).title()
-        candidates.append(
-            {
-                "poi_id": poi_id,
-                "name": name,
-                "category": normalized_category,
-                "lat": coordinates[0],
-                "lon": coordinates[1],
-                "distance_m": _distance_meters(lat, lon, *coordinates),
-                "open_time": open_time,
-                "close_time": close_time,
-                "exposure": _exposure(tags),
-                "closed_override": False,
-            }
-        )
-
-    candidates.sort(key=lambda candidate: candidate["distance_m"])
     if not candidates:
         result = {
             "candidates": [],
