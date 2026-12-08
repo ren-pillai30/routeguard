@@ -88,6 +88,7 @@ class PromptErrand(BaseModel):
     category: str = Field(min_length=1)
     tag_pairs: list[str] = Field(min_length=2, max_length=3)
     search_query: str = Field(min_length=1)
+    is_specific_place: bool
     priority: int = 0
     optional: bool = False
 
@@ -176,10 +177,11 @@ include its traffic delay and available alternatives in the final response.
 Explain actions with concise rationale, not hidden reasoning. Batch independent
 function calls in one turn instead of making one
 tool call per iteration. For initial planning with an origin_query, Turn 1 must
-call only geocode_location. Turn 2 must call search_pois once for every unique
-errand category and get_weather_window in the same response, with all calls
-issued together. Never split those searches or the weather lookup across turns.
-When the origin is already known, issue that same batch in Turn 1. For recovery
+call only geocode_location. Turn 2 must call search_pois once for each
+specific-place errand and once for each unique generic category, plus
+get_weather_window in the same response, with all calls issued together. Never
+split those searches or the weather lookup across turns. When the origin is
+already known, issue that same batch in Turn 1. For recovery
 with a known origin, issue that batch immediately. When those results are
 available, call get_travel_matrix with candidate_ids,
 then verify_and_solve_itinerary with its matrix_id. Candidate, weather, and
@@ -190,9 +192,13 @@ from get_travel_matrix to the solver; do not resend candidate lists, weather
 windows, or matrix values. Pass route_id from the
 solver result to fetch_route_geometry; the backend uses its verified stop order.
 Derive two or three standard OpenStreetMap key=value tag pairs and a concise
-search_query for every errand. Pass both as tag_pairs and search_query to
-search_pois. Use globally applicable OSM tags and dynamic query terms; do not
-use fixed category dictionaries or regional brand names. Do not repeat completed
+search_query for every errand. Also set is_specific_place to true only when the
+user names a particular venue or landmark, and false for a generic category.
+For a specific place, use its exact name as search_query and pass
+is_specific_place=true to search_pois so it returns only that named place.
+Pass both tag_pairs and search_query to search_pois. Use globally applicable
+OSM tags and dynamic query terms; do not use fixed category dictionaries or
+regional brand names. Do not repeat completed
 calls without changed inputs. For each initial request, infer search_radius_km
 from the user's stated distance, requested area, and available time window.
 Honor an explicit distance exactly. Use a smaller neighborhood radius for a
@@ -294,7 +300,7 @@ FUNCTION_DECLARATIONS = [
     ),
     _function_declaration(
         "search_pois",
-        "Find nearby places for one errand category using the requested radius.",
+        "Find nearby category candidates or one exact named place within the requested radius.",
         {
             "lat": {"type": "number"},
             "lon": {"type": "number"},
@@ -306,11 +312,19 @@ FUNCTION_DECLARATIONS = [
                 "maxItems": 12,
             },
             "search_query": {"type": "string"},
+            "is_specific_place": {"type": "boolean"},
             "radius_meters": {"type": "integer"},
             "search_radius_km": {"type": "number"},
             "closed_poi_ids": {"type": "array", "items": {"type": "string"}},
         },
-        ["lat", "lon", "category", "tag_pairs", "search_query"],
+        [
+            "lat",
+            "lon",
+            "category",
+            "tag_pairs",
+            "search_query",
+            "is_specific_place",
+        ],
     ),
     _function_declaration(
         "get_weather_window",
@@ -539,16 +553,25 @@ def _summary(result: Any) -> str:
 
 def _candidate_list(state: SessionState) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    candidate_indexes: dict[str, int] = {}
     for category, group in state.working_memory.get("candidate_pois", {}).items():
         for candidate in group:
-            if candidate["poi_id"] not in seen:
-                normalized = dict(candidate)
-                normalized["category"] = _category(
-                    str(normalized.get("category") or category)
-                )
-                candidates.append(normalized)
-                seen.add(candidate["poi_id"])
+            poi_id = str(candidate["poi_id"])
+            errand_item_ids = set(candidate.get("errand_item_ids", []))
+            if poi_id in candidate_indexes:
+                existing = candidates[candidate_indexes[poi_id]]
+                errand_item_ids.update(existing.get("errand_item_ids", []))
+                if errand_item_ids:
+                    existing["errand_item_ids"] = sorted(errand_item_ids)
+                continue
+            normalized = dict(candidate)
+            normalized["category"] = _category(
+                str(normalized.get("category") or category)
+            )
+            if errand_item_ids:
+                normalized["errand_item_ids"] = sorted(errand_item_ids)
+            candidates.append(normalized)
+            candidate_indexes[poi_id] = len(candidates) - 1
     return candidates
 
 
@@ -702,6 +725,41 @@ class ReActAgentRunner:
             "poi_search_metadata",
             {},
         ).get(category, {})
+        requested_query = str(arguments.get("search_query", "")).strip()
+        specific_searches = search_metadata.get("specific_searches", [])
+        specific_search = next(
+            (
+                search
+                for search in specific_searches
+                if (
+                    arguments.get("errand_item_id") is not None
+                    and search.get("item_id") == arguments.get("errand_item_id")
+                )
+                or (
+                    str(search.get("search_query", "")).casefold()
+                    == requested_query.casefold()
+                )
+            ),
+            None,
+        )
+        if (
+            specific_search is None
+            and len(specific_searches) == 1
+            and (
+                "is_specific_place" not in arguments
+                or bool(arguments.get("is_specific_place"))
+            )
+        ):
+            specific_search = specific_searches[0]
+        is_specific_place = bool(
+            arguments.get("is_specific_place")
+            or specific_search is not None
+        )
+        specific_errand_item_id = (
+            specific_search.get("item_id")
+            if isinstance(specific_search, Mapping)
+            else arguments.get("errand_item_id")
+        )
         tag_pairs = list(
             dict.fromkeys(
                 [
@@ -710,16 +768,29 @@ class ReActAgentRunner:
                 ]
             )
         )
-        search_query = " ".join(
-            dict.fromkeys(
-                value
-                for value in (
-                    str(search_metadata.get("search_query", "")).strip(),
-                    str(arguments.get("search_query", "")).strip(),
-                )
-                if value
+        if is_specific_place:
+            search_query = (
+                requested_query
+                or str(
+                    specific_search.get("search_query", "")
+                    if isinstance(specific_search, Mapping)
+                    else search_metadata.get("search_query", "")
+                ).strip()
             )
-        )
+        else:
+            search_query = " ".join(
+                dict.fromkeys(
+                    value
+                    for value in (
+                        str(
+                            search_metadata.get("generic_search_query")
+                            or search_metadata.get("search_query", "")
+                        ).strip(),
+                        requested_query,
+                    )
+                    if value
+                )
+            )
         origin = _point(state.working_memory.get("origin") or {
             "lat": arguments["lat"],
             "lon": arguments["lon"],
@@ -807,6 +878,7 @@ class ReActAgentRunner:
                 ),
                 "tag_pairs": tag_pairs,
                 "search_query": search_query,
+                "is_specific_place": is_specific_place,
             }
             result = await self._invoke(
                 state,
@@ -825,6 +897,24 @@ class ReActAgentRunner:
             if candidate.get("poi_id")
             not in state.working_memory.get("closed_poi_ids", set())
         ]
+        if is_specific_place:
+            candidates = candidates[:1]
+            if specific_errand_item_id is None:
+                matching_errand = next(
+                    (
+                        errand
+                        for errand in state.working_memory.get("errands", [])
+                        if _category(str(errand.get("category", "")))
+                        == category
+                        and errand.get("is_specific_place")
+                    ),
+                    None,
+                )
+                if matching_errand is not None:
+                    specific_errand_item_id = matching_errand.get("item_id")
+            if specific_errand_item_id is not None:
+                for candidate in candidates:
+                    candidate["errand_item_ids"] = [specific_errand_item_id]
         next_radius = (
             None
             if state.working_memory.get("search_radius_explicit")
@@ -850,7 +940,33 @@ class ReActAgentRunner:
                     float(candidate.get("distance_m", 0)),
                 )
             )
-        state.working_memory.setdefault("candidate_pois", {})[category] = candidates
+        candidate_groups = state.working_memory.setdefault("candidate_pois", {})
+        existing_candidates = candidate_groups.get(category, [])
+        if is_specific_place:
+            preserved_candidates = [
+                candidate
+                for candidate in existing_candidates
+                if specific_errand_item_id
+                not in candidate.get("errand_item_ids", [])
+            ]
+        else:
+            preserved_candidates = [
+                candidate
+                for candidate in existing_candidates
+                if candidate.get("errand_item_ids")
+            ]
+        merged_candidates: dict[str, dict[str, Any]] = {}
+        for candidate in [*preserved_candidates, *candidates]:
+            poi_id = str(candidate["poi_id"])
+            existing = merged_candidates.get(poi_id)
+            if existing is None:
+                merged_candidates[poi_id] = dict(candidate)
+                continue
+            errand_item_ids = set(existing.get("errand_item_ids", []))
+            errand_item_ids.update(candidate.get("errand_item_ids", []))
+            if errand_item_ids:
+                existing["errand_item_ids"] = sorted(errand_item_ids)
+        candidate_groups[category] = list(merged_candidates.values())
         state.working_memory["recovery_action"] = (
             f"searched {category} within {used_radius}m"
         )
@@ -1981,8 +2097,6 @@ class ReActAgentRunner:
                 if category:
                     errands_by_category.setdefault(category, []).append(errand)
             for category, category_errands in errands_by_category.items():
-                if memory.get("candidate_pois", {}).get(category):
-                    continue
                 metadata = memory.get("poi_search_metadata", {}).get(category, {})
                 tag_value = re.sub(
                     r"[^a-z0-9]+",
@@ -1994,20 +2108,69 @@ class ReActAgentRunner:
                     f"shop={tag_value}",
                     f"office={tag_value}",
                 ]
-                search_query = metadata.get("search_query") or " ".join(
-                    str(errand.get("name", "")).strip()
-                    for errand in category_errands
-                    if str(errand.get("name", "")).strip()
+                specific_searches = list(metadata.get("specific_searches", []))
+                if not specific_searches:
+                    specific_searches = [
+                        {
+                            "item_id": errand["item_id"],
+                            "search_query": errand.get("name", ""),
+                        }
+                        for errand in category_errands
+                        if errand.get("is_specific_place")
+                    ]
+                for specific_search in specific_searches:
+                    item_id = specific_search.get("item_id")
+                    if any(
+                        item_id in candidate.get("errand_item_ids", [])
+                        for candidate in memory.get("candidate_pois", {}).get(
+                            category,
+                            [],
+                        )
+                    ):
+                        continue
+                    await self._search(
+                        state,
+                        iteration,
+                        {
+                            "category": category,
+                            "tag_pairs": tag_pairs,
+                            "search_query": specific_search.get("search_query", ""),
+                            "is_specific_place": True,
+                            "errand_item_id": item_id,
+                        },
+                    )
+
+                generic_searches = list(metadata.get("generic_searches", []))
+                if not generic_searches:
+                    generic_searches = [
+                        {
+                            "search_query": errand.get("name", ""),
+                        }
+                        for errand in category_errands
+                        if not errand.get("is_specific_place")
+                    ]
+                has_generic_candidates = any(
+                    not candidate.get("errand_item_ids")
+                    for candidate in memory.get("candidate_pois", {}).get(
+                        category,
+                        [],
+                    )
                 )
-                await self._search(
-                    state,
-                    iteration,
-                    {
-                        "category": category,
-                        "tag_pairs": tag_pairs,
-                        "search_query": search_query,
-                    },
-                )
+                if generic_searches and not has_generic_candidates:
+                    await self._search(
+                        state,
+                        iteration,
+                        {
+                            "category": category,
+                            "tag_pairs": tag_pairs,
+                            "search_query": " ".join(
+                                str(search.get("search_query", "")).strip()
+                                for search in generic_searches
+                                if str(search.get("search_query", "")).strip()
+                            ),
+                            "is_specific_place": False,
+                        },
+                    )
 
         candidates = _candidate_list(state)
         errands = memory.get("errands", [])
@@ -2371,8 +2534,9 @@ def _task_for_plan(state: SessionState) -> str:
             "Use the returned coordinates for all subsequent tools. "
         )
     return (
-        f"{origin_instruction}Create a verified errand itinerary. Search POIs for every errand "
-        "category, inspect weather for the full schedule, fetch the travel "
+        f"{origin_instruction}Create a verified errand itinerary. Search for each "
+        "specific named place and each generic errand category, inspect weather for "
+        "the full schedule, fetch the travel "
         "matrix for the origin and candidate POIs, solve the constraints, and "
         "fetch route geometry before finalizing. Use the exact values in this "
         f"request: {json.dumps(_summary_data(state), ensure_ascii=True)}"
@@ -2501,6 +2665,10 @@ def _fallback_parse_prompt(
         tag_value = re.sub(r"[^a-z0-9]+", "_", target.casefold()).strip("_")[:80]
         if not tag_value:
             continue
+        target_words = target.split()
+        is_specific_place = len(target_words) > 1 and any(
+            word[:1].isupper() for word in target_words[1:]
+        )
         parsed_errands.append(
             {
                 "name": cleaned,
@@ -2511,6 +2679,7 @@ def _fallback_parse_prompt(
                     f"office={tag_value}",
                 ],
                 "search_query": target,
+                "is_specific_place": is_specific_place,
                 "optional": bool(
                     re.search(
                         r"\b(?:optional|if\s+time|if\s+possible)\b",
@@ -2613,6 +2782,10 @@ async def _interpret_plan_prompt(
                     "OpenStreetMap key=value tag_pairs, and a concise search_query "
                     "made from relevant terms. Infer tags from the requested task; "
                     "do not use fixed category dictionaries or regional brand names. "
+                    "For every errand, return is_specific_place as a boolean. Set "
+                    "it true for an explicitly named venue or landmark and false "
+                    "for a generic service or category. For true, keep the exact "
+                    "venue or landmark in search_query. "
                     "Also return search_radius_km. Use an explicit distance in the "
                     "request as the radius when present. Otherwise infer the radius "
                     "from the requested area and the supplied time budget: nearby "
@@ -2676,25 +2849,47 @@ async def run_initial_plan(req: PlanRequest) -> PlanResponse:
         errands = []
         for item in interpretation.errands:
             category = _category(item.category)
-            errands.append(ErrandItem(
+            errand = ErrandItem(
                 item_id=str(uuid.uuid4()),
                 name=item.name.strip(),
                 category=category,
                 priority=item.priority,
                 optional=item.optional,
-            ))
+                is_specific_place=item.is_specific_place,
+            )
+            errands.append(errand)
             metadata = poi_search_metadata.setdefault(
                 category,
-                {"tag_pairs": [], "search_queries": []},
+                {
+                    "tag_pairs": [],
+                    "search_queries": [],
+                    "specific_searches": [],
+                    "generic_searches": [],
+                    "is_specific_place": False,
+                },
             )
             for tag_pair in item.tag_pairs:
                 if tag_pair not in metadata["tag_pairs"]:
                     metadata["tag_pairs"].append(tag_pair)
             if item.search_query.strip() not in metadata["search_queries"]:
                 metadata["search_queries"].append(item.search_query.strip())
+            search_metadata_item = {
+                "item_id": errand.item_id,
+                "search_query": item.search_query.strip(),
+            }
+            if item.is_specific_place:
+                metadata["is_specific_place"] = True
+                metadata["specific_searches"].append(search_metadata_item)
+            else:
+                metadata["generic_searches"].append(search_metadata_item)
         for metadata in poi_search_metadata.values():
             metadata["tag_pairs"] = metadata["tag_pairs"][:12]
-            metadata["search_query"] = " ".join(metadata.pop("search_queries"))
+            metadata["search_query"] = " ".join(metadata["search_queries"])
+            metadata["generic_search_query"] = " ".join(
+                search["search_query"]
+                for search in metadata["generic_searches"]
+            )
+            metadata.pop("search_queries")
     if search_radius_km is None:
         search_radius_km = _default_search_radius_km(time_budget_minutes)
     if (origin is None and origin_query is None) or errands is None:

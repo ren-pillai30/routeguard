@@ -17,6 +17,7 @@ class ErrandItem(BaseModel):
     category: str
     priority: int = 0
     optional: bool = False
+    is_specific_place: bool = False
 
 
 class POICandidate(BaseModel):

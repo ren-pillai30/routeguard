@@ -346,6 +346,13 @@ def verify_and_solve_itinerary(
             if _categories_match(category, candidate_category)
             for candidate in candidates
         ]
+        if errand.get("is_specific_place"):
+            item_id = str(errand.get("item_id", ""))
+            category_candidates = [
+                candidate
+                for candidate in category_candidates
+                if item_id in candidate.get("errand_item_ids", [])
+            ]
         unique_candidates = {
             candidate["poi_id"]: candidate for candidate in category_candidates
         }

@@ -9,6 +9,7 @@ export interface ErrandItem {
   category: string
   priority?: number
   optional?: boolean
+  is_specific_place?: boolean
 }
 
 export interface POICandidate {

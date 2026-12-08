@@ -259,13 +259,9 @@ def _tomtom_candidates(
         poi = poi if isinstance(poi, Mapping) else {}
         address = result.get("address")
         address = address if isinstance(address, Mapping) else {}
-        try:
-            distance_m = float(result.get("dist"))
-        except (TypeError, ValueError):
-            distance_m = _distance_meters(lat, lon, result_lat, result_lon)
-        if not math.isfinite(distance_m) or distance_m < 0:
-            distance_m = _distance_meters(lat, lon, result_lat, result_lon)
-        if distance_m > radius_meters:
+        distance_m = _distance_meters(lat, lon, result_lat, result_lon)
+        maximum_distance_m = max(radius_meters * 1.5, 15_000.0)
+        if distance_m > maximum_distance_m:
             continue
         open_time, close_time = _opening_times(None)
         candidates.append(
@@ -301,6 +297,7 @@ async def _search_tomtom(
     category: str,
     search_query: str,
     excluded_ids: set[str],
+    is_specific_place: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
     api_key = os.getenv("TOMTOM_API_KEY", "").strip()
     if not api_key:
@@ -317,7 +314,12 @@ async def _search_tomtom(
                     "lat": lat,
                     "lon": lon,
                     "radius": radius_meters,
-                    "limit": 8,
+                    "limit": 3 if is_specific_place else 8,
+                    **(
+                        {"typeahead": "false"}
+                        if is_specific_place
+                        else {}
+                    ),
                 },
             )
             payload = parse_json_response(response, "TomTom")
@@ -431,6 +433,7 @@ async def search_pois(
     tag_pairs: Sequence[str] | None = None,
     search_query: str | None = None,
     search_radius_km: float | None = None,
+    is_specific_place: bool = False,
 ) -> dict[str, Any]:
     if search_radius_km is not None:
         if not math.isfinite(search_radius_km) or search_radius_km <= 0:
@@ -457,6 +460,7 @@ async def search_pois(
     excluded_ids = set(closed_poi_ids or ())
     cache_key = (
         "pois",
+        "distance-guard-v2",
         round(lat, 3),
         round(lon, 3),
         normalized_category,
@@ -465,6 +469,7 @@ async def search_pois(
         tuple(tags),
         query.casefold(),
         tuple(sorted(excluded_ids)),
+        is_specific_place,
     )
     cached = get_cached(cache_key)
     if cached is not None:
@@ -477,7 +482,12 @@ async def search_pois(
         normalized_category,
         query,
         excluded_ids,
+        is_specific_place,
     )
+    if is_specific_place and candidates:
+        result = {"candidates": candidates[:1]}
+        set_cached(cache_key, result)
+        return result
     if len(candidates) >= 2:
         result = {"candidates": candidates[:6]}
         set_cached(cache_key, result)
@@ -551,7 +561,7 @@ async def search_pois(
     except httpx.HTTPError:
         pass
 
-    if len(candidates) < 2:
+    if len(candidates) < (1 if is_specific_place else 2):
         fallback_candidates = await _search_nominatim(
             lat,
             lon,
@@ -573,7 +583,9 @@ async def search_pois(
         )
 
     if candidates:
-        result = {"candidates": candidates[:6]}
+        result = {
+            "candidates": candidates[:1] if is_specific_place else candidates[:6]
+        }
         set_cached(cache_key, result)
     elif service_available:
         result = {
