@@ -17,19 +17,10 @@ from agent import SESSIONS, run_disruption_recovery, run_initial_plan
 from schemas import DisruptRequest, DisruptResponse, PlanRequest, PlanResponse
 
 
-app = FastAPI()
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+api = FastAPI()
 
 
-@app.exception_handler(RequestValidationError)
+@api.exception_handler(RequestValidationError)
 async def handle_invalid_request(
     request: Request,
     exc: RequestValidationError,
@@ -40,12 +31,23 @@ async def handle_invalid_request(
     )
 
 
-@app.get("/health")
+@api.exception_handler(Exception)
+async def handle_unexpected_error(
+    _request: Request,
+    exc: Exception,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=500,
+        content={"detail": str(exc)},
+    )
+
+
+@api.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/api/plan", response_model=PlanResponse)
+@api.post("/api/plan", response_model=PlanResponse)
 async def create_plan(request: PlanRequest) -> PlanResponse:
     try:
         return await run_initial_plan(request)
@@ -53,7 +55,7 @@ async def create_plan(request: PlanRequest) -> PlanResponse:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/disrupt", response_model=DisruptResponse)
+@api.post("/api/disrupt", response_model=DisruptResponse)
 async def recover_disruption(request: DisruptRequest) -> DisruptResponse:
     session_id = request.session_id
     if not session_id or session_id not in SESSIONS:
@@ -63,3 +65,14 @@ async def recover_disruption(request: DisruptRequest) -> DisruptResponse:
         return await run_disruption_recovery(request)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+app = CORSMiddleware(
+    app=api,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)

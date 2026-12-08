@@ -45,7 +45,7 @@ from tools import (
 )
 
 
-MODEL_NAME = "gemini-2.5-flash"
+MODEL_NAME = "gemini-3.5-flash-lite"
 DEFAULT_SEARCH_RADIUS_METERS = 3500
 EXPANDED_SEARCH_RADII_METERS = (7000, 9000)
 RAIN_PRIORITY_THRESHOLD = 40.0
