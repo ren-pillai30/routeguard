@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+env_path = Path(__file__).resolve().parent / ".env"
+load_dotenv(dotenv_path=env_path, override=True)
+
 import json
 import inspect
 import time
@@ -9,7 +17,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
-from dotenv import load_dotenv
 from fastapi.encoders import jsonable_encoder
 from google import genai
 from google.genai import types
@@ -46,6 +53,23 @@ RAIN_SURGE_PROBABILITY = 90.0
 RAIN_SURGE_DURATION_MINUTES = 15
 DEFAULT_TRAFFIC_MULTIPLIER = 1.65
 DEFAULT_TRAFFIC_DELAY_MINUTES = 25.0
+API_KEY_PLACEHOLDERS = (
+    "your_api_key",
+    "your_key",
+    "your key",
+    "your_gemini_api_key",
+    "your-google-api-key",
+    "your-gemini-api-key",
+    "insert_api_key",
+    "insert-api-key",
+    "replace_me",
+    "replace-me",
+    "replace-with-your-api-key",
+    "placeholder",
+    "change_me",
+    "change-me",
+    "changeme",
+)
 TracePhase = Literal["THINK", "TOOL_CALL", "OBSERVE", "REFLECT", "FINALIZE"]
 PoiCategory = Literal[
     "pharmacy",
@@ -400,8 +424,22 @@ class ReActAgentRunner:
     model_name = MODEL_NAME
 
     def __init__(self, client: Any | None = None) -> None:
-        load_dotenv()
-        self.client = client if client is not None else genai.Client()
+        if client is not None:
+            self.client = client
+            return
+        api_key = (
+            os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
+        ).strip().strip('"').strip("'")
+        normalized_api_key = api_key.casefold()
+        if not api_key or any(
+            placeholder in normalized_api_key
+            for placeholder in API_KEY_PLACEHOLDERS
+        ):
+            raise RuntimeError(
+                "Set a non-placeholder GEMINI_API_KEY or GOOGLE_API_KEY "
+                "in backend/.env."
+            )
+        self.client = genai.Client(api_key=api_key)
 
     def _append_trace(
         self,

@@ -1,6 +1,12 @@
 from __future__ import annotations
 
-import dotenv
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+env_path = Path(__file__).resolve().parent / ".env"
+load_dotenv(dotenv_path=env_path, override=True)
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -10,8 +16,6 @@ from fastapi.responses import JSONResponse
 from agent import SESSIONS, run_disruption_recovery, run_initial_plan
 from schemas import DisruptRequest, DisruptResponse, PlanRequest, PlanResponse
 
-
-dotenv.load_dotenv()
 
 app = FastAPI()
 app.add_middleware(
