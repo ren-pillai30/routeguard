@@ -1267,7 +1267,11 @@ async def run_initial_plan(req: PlanRequest) -> PlanResponse:
     await runner.run(state, _task_for_plan(state))
     if state.plan is None:
         raise RuntimeError("The agent completed without a plan.")
-    return PlanResponse(plan=state.plan, trace=state.trace)
+    return PlanResponse(
+        plan=state.plan,
+        trace=state.trace,
+        session_id=state.session_id,
+    )
 
 
 def _recovery_inputs(req: DisruptRequest) -> tuple[Any, list[Any], datetime, datetime, str]:
@@ -1393,6 +1397,10 @@ async def run_disruption_recovery(req: DisruptRequest) -> DisruptResponse:
         deadline,
         travel_mode,
     )
+    if req.session_id and req.session_id in SESSIONS:
+        SESSIONS.pop(state.session_id, None)
+        state.session_id = req.session_id
+        SESSIONS[state.session_id] = state
     state.working_memory["previous_plan"] = req.plan
     state.working_memory["disruption_type"] = req.disruption_type
     state.working_memory["healed"] = True

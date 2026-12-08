@@ -15,6 +15,8 @@ class ErrandItem(BaseModel):
     item_id: str
     name: str
     category: str
+    priority: int = 0
+    optional: bool = False
 
 
 class POICandidate(BaseModel):
@@ -57,6 +59,11 @@ class ItineraryPlan(BaseModel):
     route_geometry: dict[str, Any] | None = None
     dropped_items: list[ErrandItem] = Field(default_factory=list)
     advisory: str | None = None
+    origin: Coordinate | None = None
+    departure_iso: datetime | None = None
+    deadline_iso: datetime | None = None
+    errands: list[ErrandItem] = Field(default_factory=list)
+    travel_mode: str = "bike"
 
 
 class TraceStep(BaseModel):
@@ -74,18 +81,26 @@ class PlanRequest(BaseModel):
     errands: list[ErrandItem]
     start_time: datetime
     end_time: datetime
+    travel_mode: str = "bike"
 
 
 class PlanResponse(BaseModel):
     plan: ItineraryPlan
     trace: list[TraceStep] = Field(default_factory=list)
+    session_id: str
 
 
 class DisruptRequest(BaseModel):
     plan: ItineraryPlan
     disruption_type: Literal["rain_surge", "store_closed", "traffic_delay"]
+    session_id: str | None = None
     poi_id: str | None = None
     delay_minutes: float | None = Field(default=None, gt=0)
+    origin: Coordinate | None = None
+    errands: list[ErrandItem] | None = None
+    departure_iso: datetime | None = None
+    deadline_iso: datetime | None = None
+    travel_mode: str | None = None
 
 
 class DiffSummary(BaseModel):
@@ -96,6 +111,8 @@ class DiffSummary(BaseModel):
 
 
 class DisruptResponse(BaseModel):
-    plan: ItineraryPlan
+    previous_plan: ItineraryPlan
+    updated_plan: ItineraryPlan
+    recovery_trace: list[TraceStep] = Field(default_factory=list)
     diff_summary: DiffSummary
-    trace: list[TraceStep] = Field(default_factory=list)
+    agent_rationale: str
