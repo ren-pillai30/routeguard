@@ -21,7 +21,7 @@ from typing import Any, Literal
 from fastapi.encoders import jsonable_encoder
 from google import genai
 from google.genai import types
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from schemas import (
     Coordinate,
@@ -72,26 +72,27 @@ API_KEY_PLACEHOLDERS = (
     "changeme",
 )
 TracePhase = Literal["THINK", "TOOL_CALL", "OBSERVE", "REFLECT", "FINALIZE"]
-PoiCategory = Literal[
-    "pharmacy",
-    "supermarket",
-    "grocery",
-    "post_office",
-    "courier",
-    "parcel",
-    "bank",
-    "atm",
-    "bakery",
-    "cafe",
-    "hardware",
-]
 
 
 class PromptErrand(BaseModel):
     name: str = Field(min_length=1)
-    category: PoiCategory
+    category: str = Field(min_length=1)
+    tag_pairs: list[str] = Field(min_length=2, max_length=3)
+    search_query: str = Field(min_length=1)
     priority: int = 0
     optional: bool = False
+
+    @field_validator("tag_pairs")
+    @classmethod
+    def validate_tag_pairs(cls, values: list[str]) -> list[str]:
+        if any(
+            "=" not in pair
+            or not pair.split("=", 1)[0].strip()
+            or not pair.split("=", 1)[1].strip()
+            for pair in values
+        ):
+            raise ValueError("Each tag pair must use the key=value format.")
+        return values
 
 
 class PromptInterpretation(BaseModel):
@@ -128,7 +129,11 @@ succeeds. Use tool result statuses and IDs as authoritative. Pass matrix_id
 from get_travel_matrix to the solver; do not resend candidate lists, weather
 windows, or matrix values. Pass route_id from the
 solver result to fetch_route_geometry; the backend uses its verified stop order.
-Do not repeat completed calls without changed inputs.
+Derive two or three standard OpenStreetMap key=value tag pairs and a concise
+search_query for every errand. Pass both as tag_pairs and search_query to
+search_pois. Use globally applicable OSM tags and dynamic query terms; do not
+use fixed category dictionaries or regional brand names. Do not repeat completed
+calls without changed inputs.
 """.strip()
 
 
@@ -230,10 +235,17 @@ FUNCTION_DECLARATIONS = [
             "lat": {"type": "number"},
             "lon": {"type": "number"},
             "category": {"type": "string"},
+            "tag_pairs": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 2,
+                "maxItems": 12,
+            },
+            "search_query": {"type": "string"},
             "radius_meters": {"type": "integer"},
             "closed_poi_ids": {"type": "array", "items": {"type": "string"}},
         },
-        ["lat", "lon", "category"],
+        ["lat", "lon", "category", "tag_pairs", "search_query"],
     ),
     _function_declaration(
         "get_weather_window",
@@ -486,6 +498,7 @@ def _summary_data(state: SessionState) -> dict[str, Any]:
         "origin": _dump(memory.get("origin")),
         "origin_query": memory.get("origin_query"),
         "errands": _dump(memory.get("errands", [])),
+        "poi_search_metadata": memory.get("poi_search_metadata", {}),
         "departure_iso": _dump(memory.get("departure_iso")),
         "deadline_iso": _dump(memory.get("deadline_iso")),
         "travel_mode": memory.get("travel_mode", "bike"),
@@ -602,6 +615,28 @@ class ReActAgentRunner:
         arguments: dict[str, Any],
     ) -> dict[str, Any]:
         category = _category(str(arguments["category"]))
+        search_metadata = state.working_memory.get(
+            "poi_search_metadata",
+            {},
+        ).get(category, {})
+        tag_pairs = list(
+            dict.fromkeys(
+                [
+                    *search_metadata.get("tag_pairs", []),
+                    *(arguments.get("tag_pairs") or []),
+                ]
+            )
+        )
+        search_query = " ".join(
+            dict.fromkeys(
+                value
+                for value in (
+                    str(search_metadata.get("search_query", "")).strip(),
+                    str(arguments.get("search_query", "")).strip(),
+                )
+                if value
+            )
+        )
         origin = _point(state.working_memory.get("origin") or {
             "lat": arguments["lat"],
             "lon": arguments["lon"],
@@ -645,6 +680,8 @@ class ReActAgentRunner:
                 "closed_poi_ids": sorted(
                     state.working_memory.get("closed_poi_ids", set())
                 ),
+                "tag_pairs": tag_pairs,
+                "search_query": search_query,
             }
             result = await self._invoke(
                 state,
@@ -2009,10 +2046,11 @@ async def _interpret_plan_prompt(
         config=types.GenerateContentConfig(
             system_instruction=(
                 "Convert the user's route request into its starting location and "
-                "ordered errands. Do not invent errands or locations. Use only "
-                "these exact POI categories: pharmacy, supermarket, grocery, "
-                "post_office, courier, parcel, bank, atm, bakery, cafe, hardware. "
-                "Use grocery for grocery shopping and parcel for parcel drop-offs. "
+                "ordered errands. Do not invent errands or locations. For every "
+                "errand, provide a concise category, two or three standard global "
+                "OpenStreetMap key=value tag_pairs, and a concise search_query "
+                "made from relevant terms. Infer tags from the requested task; "
+                "do not use fixed category dictionaries or regional brand names. "
                 "Preserve task names. "
                 "Mark an errand optional only when the user explicitly makes it "
                 "optional. Set higher priority numbers for more urgent errands."
@@ -2036,6 +2074,7 @@ async def run_initial_plan(req: PlanRequest) -> PlanResponse:
     errands = req.errands
     origin_query: str | None = None
     interpretation_latency: float | None = None
+    poi_search_metadata: dict[str, dict[str, Any]] = {}
     if req.prompt is not None:
         interpretation, interpretation_latency = await _interpret_plan_prompt(
             req.prompt.strip(),
@@ -2045,16 +2084,28 @@ async def run_initial_plan(req: PlanRequest) -> PlanResponse:
         if not origin_query:
             raise ValueError("The route request must include a starting location.")
         origin = None
-        errands = [
-            ErrandItem(
+        errands = []
+        for item in interpretation.errands:
+            category = _category(item.category)
+            errands.append(ErrandItem(
                 item_id=str(uuid.uuid4()),
                 name=item.name.strip(),
-                category=item.category,
+                category=category,
                 priority=item.priority,
                 optional=item.optional,
+            ))
+            metadata = poi_search_metadata.setdefault(
+                category,
+                {"tag_pairs": [], "search_queries": []},
             )
-            for item in interpretation.errands
-        ]
+            for tag_pair in item.tag_pairs:
+                if tag_pair not in metadata["tag_pairs"]:
+                    metadata["tag_pairs"].append(tag_pair)
+            if item.search_query.strip() not in metadata["search_queries"]:
+                metadata["search_queries"].append(item.search_query.strip())
+        for metadata in poi_search_metadata.values():
+            metadata["tag_pairs"] = metadata["tag_pairs"][:12]
+            metadata["search_query"] = " ".join(metadata.pop("search_queries"))
     if (origin is None and origin_query is None) or errands is None:
         raise ValueError("A starting location and errands are required.")
     state = _new_state(
@@ -2065,6 +2116,8 @@ async def run_initial_plan(req: PlanRequest) -> PlanResponse:
         req.end_time,
         req.travel_mode,
     )
+    if poi_search_metadata:
+        state.working_memory["poi_search_metadata"] = poi_search_metadata
     if origin_query is not None:
         state.working_memory["origin_query"] = origin_query
         state.trace.append(
