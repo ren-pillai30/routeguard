@@ -1,0 +1,101 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class Coordinate(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
+
+
+class ErrandItem(BaseModel):
+    item_id: str
+    name: str
+    category: str
+
+
+class POICandidate(BaseModel):
+    poi_id: str
+    name: str
+    category: str
+    lat: float
+    lon: float
+    distance_m: float
+    open_time: str
+    close_time: str
+    exposure: Literal["covered", "outdoor"]
+    closed_override: bool
+
+
+class WeatherWindow(BaseModel):
+    start_iso: datetime
+    end_iso: datetime
+    precipitation_probability: float = Field(ge=0, le=100)
+    precipitation_mm: float = Field(ge=0)
+
+
+class ScheduledStop(BaseModel):
+    errand: ErrandItem
+    poi: POICandidate
+    arrival_iso: datetime
+    departure_iso: datetime
+    travel_time_minutes: float = Field(ge=0)
+
+
+class ItineraryPlan(BaseModel):
+    status: Literal[
+        "VERIFIED OPTIMAL",
+        "SELF-HEALED",
+        "DEGRADED - 1 DROPPED",
+        "INFEASIBLE",
+    ]
+    stops: list[ScheduledStop] = Field(default_factory=list)
+    total_duration_minutes: float = Field(ge=0)
+    route_geometry: dict[str, Any] | None = None
+    dropped_items: list[ErrandItem] = Field(default_factory=list)
+    advisory: str | None = None
+
+
+class TraceStep(BaseModel):
+    iteration: int = Field(ge=0)
+    phase: Literal["THINK", "TOOL_CALL", "OBSERVE", "REFLECT", "FINALIZE"]
+    thought: str
+    tool_name: str | None = None
+    tool_args: dict[str, Any] | None = None
+    tool_result_summary: str | None = None
+    latency_ms: float | None = Field(default=None, ge=0)
+
+
+class PlanRequest(BaseModel):
+    origin: Coordinate
+    errands: list[ErrandItem]
+    start_time: datetime
+    end_time: datetime
+
+
+class PlanResponse(BaseModel):
+    plan: ItineraryPlan
+    trace: list[TraceStep] = Field(default_factory=list)
+
+
+class DisruptRequest(BaseModel):
+    plan: ItineraryPlan
+    disruption_type: Literal["rain_surge", "store_closed", "traffic_delay"]
+    poi_id: str | None = None
+    delay_minutes: float | None = Field(default=None, gt=0)
+
+
+class DiffSummary(BaseModel):
+    added_stops: list[str] = Field(default_factory=list)
+    removed_stops: list[str] = Field(default_factory=list)
+    changed_stops: list[str] = Field(default_factory=list)
+    summary: str
+
+
+class DisruptResponse(BaseModel):
+    plan: ItineraryPlan
+    diff_summary: DiffSummary
+    trace: list[TraceStep] = Field(default_factory=list)
