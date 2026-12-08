@@ -41,10 +41,8 @@ export interface MapCanvasProps {
   maxRainRiskPercent?: number | null
 }
 
-const TILE_URL =
-  'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
-const TILE_ATTRIBUTION =
-  '&copy; <a href="https://carto.com/attributions">CARTO</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+const TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
+const TILE_ATTRIBUTION = '&copy; OpenStreetMap contributors'
 const GLOBAL_OVERVIEW: LatLngExpression = [20, 0]
 
 const statusStyles: Record<string, string> = {
@@ -310,7 +308,7 @@ export function MapCanvas({
   const rainRisk = maxRainRisk(activePlan, maxRainRiskPercent)
 
   return (
-    <section className="flex h-screen min-h-[480px] flex-col bg-background text-foreground">
+    <section className="flex h-full min-h-[320px] flex-col bg-background text-foreground">
       <header className="z-[1000] flex flex-wrap items-center gap-x-6 gap-y-3 border-b border-border bg-panel px-4 py-3 shadow-lg sm:px-6">
         <div className="flex min-w-48 flex-col gap-1">
           <span className="text-[10px] font-semibold uppercase tracking-[0.18em] text-muted">

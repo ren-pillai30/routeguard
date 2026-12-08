@@ -48,6 +48,10 @@ body {
   background: #09090B;
 }
 
+.leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(90%);
+}
+
 .leaflet-popup-content-wrapper,
 .leaflet-popup-tip {
   border: 1px solid #27272A;
