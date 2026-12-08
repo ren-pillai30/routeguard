@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from datetime import datetime, time, timedelta, timezone
-from itertools import permutations, product
+from datetime import date, datetime, time, timedelta, tzinfo
+from itertools import combinations, permutations, product
 from math import isfinite
 from typing import Any
 
 
 DEFAULT_SERVICE_MINUTES = 10.0
+DEFAULT_OPEN_MINUTES = 7 * 60
+DEFAULT_CLOSE_MINUTES = 22 * 60
+MINUTES_PER_DAY = 24 * 60
 RAIN_EXPOSURE_THRESHOLD = 50.0
 OPENING_HOURS_PATTERN = re.compile(
     r"(?<!\d)(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})"
@@ -32,34 +35,122 @@ def _parse_datetime(value: Any) -> datetime:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     else:
         raise TypeError("Schedule timestamps must be ISO strings or datetimes.")
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed
+    return parsed.replace(tzinfo=None)
+
+
+def _timezone(value: Any) -> tzinfo | None:
+    if isinstance(value, datetime):
+        return value.tzinfo
+    if isinstance(value, str):
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo
+    return None
 
 
 def _category(value: Any) -> str:
-    return str(value).strip().lower().replace(" ", "_")
+    return re.sub(r"[\s-]+", "_", str(value).strip().lower())
 
 
-def _normalized_close_time(candidate: Mapping[str, Any]) -> str:
-    if "opening_hours" in candidate:
-        opening_hours = candidate.get("opening_hours")
-        if opening_hours is None:
-            return "22:00"
-        normalized_hours = str(opening_hours).strip().lower()
-        if not normalized_hours or normalized_hours == "24/7":
-            return "22:00"
-        if normalized_hours in {"off", "closed"}:
-            return "00:00"
-        if not OPENING_HOURS_PATTERN.search(str(opening_hours)):
-            return "22:00"
+def _categories_match(errand_category: Any, poi_category: Any) -> bool:
+    errand = _category(errand_category)
+    poi = _category(poi_category)
+    return bool(errand and poi and (errand == poi or errand in poi or poi in errand))
 
-    close_time = candidate.get("close_time")
+
+def _clock_minutes(value: Any) -> int | None:
+    if isinstance(value, datetime):
+        return value.hour * 60 + value.minute
+    if isinstance(value, time):
+        return value.hour * 60 + value.minute
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
     try:
-        time.fromisoformat(str(close_time))
-    except (TypeError, ValueError):
-        return "22:00"
-    return str(close_time)
+        parsed_datetime = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        parsed_datetime = None
+    if parsed_datetime is not None:
+        return parsed_datetime.hour * 60 + parsed_datetime.minute
+    try:
+        parsed_time = time.fromisoformat(text)
+    except ValueError:
+        match = OPENING_HOURS_PATTERN.search(text)
+        if match is None:
+            return None
+        try:
+            parsed_time = time.fromisoformat(match.group(1))
+        except ValueError:
+            return None
+    return parsed_time.hour * 60 + parsed_time.minute
+
+
+def _opening_minutes(candidate: Mapping[str, Any]) -> int:
+    opening = _clock_minutes(candidate.get("open_time"))
+    if opening is not None:
+        return opening
+    opening_hours = str(candidate.get("opening_hours") or "").strip().lower()
+    if opening_hours == "24/7":
+        return 0
+    matches = list(OPENING_HOURS_PATTERN.finditer(opening_hours))
+    if matches:
+        parsed = _clock_minutes(matches[0].group(1))
+        if parsed is not None:
+            return parsed
+    return DEFAULT_OPEN_MINUTES
+
+
+def _closing_minutes(candidate: Mapping[str, Any]) -> int:
+    opening_hours = str(candidate.get("opening_hours") or "").strip().lower()
+    if opening_hours in {"off", "closed"}:
+        return 0
+    closing = _clock_minutes(candidate.get("close_time"))
+    if closing is not None:
+        return closing
+    matches = list(OPENING_HOURS_PATTERN.finditer(opening_hours))
+    if matches:
+        parsed = _clock_minutes(matches[-1].group(2))
+        if parsed is not None:
+            return parsed
+    return DEFAULT_CLOSE_MINUTES
+
+
+def _format_minutes(value: int) -> str:
+    normalized = value % MINUTES_PER_DAY
+    return f"{normalized // 60:02d}:{normalized % 60:02d}"
+
+
+def _schedule_datetime(schedule_date: date, minute: float) -> datetime:
+    return datetime.combine(schedule_date, time.min) + timedelta(minutes=minute)
+
+
+def _schedule_iso(
+    schedule_date: date,
+    minute: float,
+    schedule_timezone: tzinfo | None,
+) -> str:
+    value = _schedule_datetime(schedule_date, minute)
+    if schedule_timezone is not None:
+        value = value.replace(tzinfo=schedule_timezone)
+    return value.isoformat()
+
+
+def _service_window(
+    arrival: float,
+    opening: int,
+    closing: int,
+) -> tuple[float, float]:
+    day_start = int(arrival // MINUTES_PER_DAY) * MINUTES_PER_DAY
+    opening_time = day_start + opening
+    closing_time = day_start + closing
+    if closing <= opening:
+        closing_time += MINUTES_PER_DAY
+    if arrival < opening_time:
+        arrival = opening_time
+    elif arrival > closing_time:
+        arrival = opening_time + MINUTES_PER_DAY
+        closing_time += MINUTES_PER_DAY
+    return arrival, closing_time
 
 
 def _candidate_groups(
@@ -77,7 +168,10 @@ def _candidate_groups(
                 entries.extend((_as_mapping(value), str(category)) for value in values)
             elif isinstance(values, Mapping):
                 entries.append((_as_mapping(values), str(category)))
-    elif isinstance(candidate_pois, Sequence) and not isinstance(candidate_pois, (str, bytes)):
+    elif isinstance(candidate_pois, Sequence) and not isinstance(
+        candidate_pois,
+        (str, bytes),
+    ):
         entries = [(_as_mapping(value), "") for value in candidate_pois]
     else:
         raise TypeError("candidate_pois must be a sequence or category mapping.")
@@ -91,7 +185,12 @@ def _candidate_groups(
         poi_id = str(candidate.get("poi_id", ""))
         if not poi_id:
             raise ValueError("Each POI candidate must have a poi_id.")
-        candidate["close_time"] = _normalized_close_time(candidate)
+        open_minutes = _opening_minutes(candidate)
+        close_minutes = _closing_minutes(candidate)
+        candidate["open_time"] = _format_minutes(open_minutes)
+        candidate["close_time"] = _format_minutes(close_minutes)
+        candidate["_open_minutes"] = open_minutes
+        candidate["_close_minutes"] = close_minutes
         if poi_id not in seen:
             candidate["_matrix_index"] = len(ordered_candidates) + 1
             ordered_candidates.append(candidate)
@@ -126,7 +225,7 @@ def _weather_windows(weather_windows: Any) -> list[dict[str, Any]]:
             )
         )
         if window["_end"] < window["_start"]:
-            raise ValueError("Weather window end_iso must not precede start_iso.")
+            window["_end"] += timedelta(days=1)
         windows.append(window)
     return windows
 
@@ -145,18 +244,6 @@ def _rain_minutes(
         if overlap_end > overlap_start:
             exposed_minutes += (overlap_end - overlap_start).total_seconds() / 60
     return exposed_minutes
-
-
-def _close_datetime(close_time: Any, schedule_start: datetime) -> datetime:
-    try:
-        close_clock = time.fromisoformat(str(close_time))
-    except (TypeError, ValueError):
-        close_clock = time(22, 0)
-    return datetime.combine(
-        schedule_start.date(),
-        close_clock,
-        tzinfo=schedule_start.tzinfo,
-    )
 
 
 def _matrix_duration(
@@ -198,6 +285,18 @@ def _failure(
     }
 
 
+def _closest_failure(failures: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    if not failures:
+        return None
+    return max(
+        failures,
+        key=lambda failure: (
+            failure["_completed_stops"],
+            -failure["_violation_minutes"],
+        ),
+    )
+
+
 def verify_and_solve_itinerary(
     origin: Any,
     errands: Sequence[Any],
@@ -209,9 +308,11 @@ def verify_and_solve_itinerary(
     travel_mode: str = "bike",
 ) -> dict[str, Any]:
     schedule_start = _parse_datetime(departure_iso)
-    deadline = _parse_datetime(deadline_iso)
-    if deadline <= schedule_start:
-        raise ValueError("deadline_iso must be later than departure_iso.")
+    schedule_date = schedule_start.date()
+    schedule_timezone = _timezone(departure_iso)
+    start_minutes = schedule_start.hour * 60 + schedule_start.minute
+    deadline_time = _parse_datetime(deadline_iso)
+    deadline_minutes = deadline_time.hour * 60 + deadline_time.minute
 
     errand_items = [_as_mapping(errand) for errand in errands]
     weather = _weather_windows(weather_windows)
@@ -219,7 +320,6 @@ def verify_and_solve_itinerary(
         (window["_probability"] for window in weather),
         default=0.0,
     )
-
     if not errand_items:
         return {
             "status": "FEASIBLE",
@@ -227,33 +327,44 @@ def verify_and_solve_itinerary(
             "dropped_errands": [],
             "return_leg_mins": 0.0,
             "total_mins": 0.0,
-            "deadline_margin_mins": (
-                deadline - schedule_start
-            ).total_seconds() / 60,
+            "deadline_margin_mins": deadline_minutes - start_minutes,
             "rain_exposure_score": 0.0,
             "max_rain_prob": max_rain_probability,
+            "infeasible_reason": None,
         }
 
     _as_mapping(origin)
     groups, ordered_candidates = _candidate_groups(candidate_pois)
-    origin_index = 0
-    choices: list[list[dict[str, Any]]] = []
-    active_errands: list[dict[str, Any]] = []
-    dropped_optional: list[dict[str, Any]] = []
+    choices_by_errand: dict[int, list[dict[str, Any]]] = {}
+    unavailable: list[int] = []
     failures: list[dict[str, Any]] = []
-    for errand in errand_items:
+    for errand_index, errand in enumerate(errand_items):
         category = _category(errand.get("category", ""))
-        category_candidates = groups.get(category, [])
+        category_candidates = [
+            candidate
+            for candidate_category, candidates in groups.items()
+            if _categories_match(category, candidate_category)
+            for candidate in candidates
+        ]
+        unique_candidates = {
+            candidate["poi_id"]: candidate for candidate in category_candidates
+        }
+        category_candidates = sorted(
+            unique_candidates.values(),
+            key=lambda candidate: float(candidate.get("distance_m", 0)),
+        )
         open_candidates = [
             candidate
             for candidate in category_candidates
             if not candidate.get("closed_override", False)
+            and candidate["_close_minutes"] > 0
         ][:3]
         if open_candidates:
-            active_errands.append(errand)
-            choices.append(open_candidates)
-        else:
-            failure = _failure(
+            choices_by_errand[errand_index] = open_candidates
+            continue
+        unavailable.append(errand_index)
+        failures.append(
+            _failure(
                 errand,
                 (
                     "All candidate locations for this errand are marked closed."
@@ -269,237 +380,326 @@ def verify_and_solve_itinerary(
                 0,
                 category_candidates[0] if category_candidates else None,
             )
-            if errand.get("optional", False):
-                dropped_optional.append(errand)
-                continue
-            return {
-                "status": "INFEASIBLE",
-                **{
-                    key: value
-                    for key, value in failure.items()
-                    if not key.startswith("_")
-                },
-            }
-
-    if not active_errands:
-        return {
-            "status": "FEASIBLE",
-            "ordered_stops": [],
-            "dropped_errands": dropped_optional,
-            "return_leg_mins": 0.0,
-            "total_mins": 0.0,
-            "deadline_margin_mins": (
-                deadline - schedule_start
-            ).total_seconds() / 60,
-            "rain_exposure_score": 0.0,
-            "max_rain_prob": max_rain_probability,
-        }
+        )
 
     required_matrix_size = len(ordered_candidates) + 1
-    if len(travel_matrix) < required_matrix_size or any(
-        len(row) < required_matrix_size for row in travel_matrix
+    if choices_by_errand and (
+        len(travel_matrix) < required_matrix_size
+        or any(len(row) < required_matrix_size for row in travel_matrix)
     ):
         raise ValueError(
             "travel_matrix must use origin at index 0 followed by unique POIs "
             "in candidate input order."
         )
 
-    best: dict[str, Any] | None = None
-    for assignment in product(*choices):
-        if len({candidate["poi_id"] for candidate in assignment}) != len(assignment):
-            continue
-        for route in permutations(zip(active_errands, assignment)):
-            current_time = schedule_start
-            previous_index = origin_index
-            total_minutes = 0.0
-            rain_score = 0.0
-            ordered_stops: list[dict[str, Any]] = []
-            route_failed = False
+    def evaluate_subset(
+        errand_indices: Sequence[int],
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        if not errand_indices:
+            return (
+                {
+                    "status": "FEASIBLE",
+                    "ordered_stops": [],
+                    "return_leg_mins": 0.0,
+                    "total_mins": 0.0,
+                    "deadline_margin_mins": deadline_minutes - start_minutes,
+                    "rain_exposure_score": 0.0,
+                    "max_rain_prob": max_rain_probability,
+                },
+                [],
+            )
 
-            for errand, candidate in route:
-                destination_index = candidate["_matrix_index"]
-                travel_minutes = _matrix_duration(
+        subset_failures: list[dict[str, Any]] = []
+        best: dict[str, Any] | None = None
+        subset_choices = [choices_by_errand[index] for index in errand_indices]
+        for assignment in product(*subset_choices):
+            if len({candidate["poi_id"] for candidate in assignment}) != len(assignment):
+                continue
+            paired_errands = list(zip(errand_indices, assignment))
+            for route in permutations(paired_errands):
+                current_minute = float(start_minutes)
+                previous_index = 0
+                total_minutes = 0.0
+                rain_score = 0.0
+                ordered_stops: list[dict[str, Any]] = []
+                route_failed = False
+
+                for errand_index, candidate in route:
+                    errand = errand_items[errand_index]
+                    destination_index = candidate["_matrix_index"]
+                    travel_minutes = _matrix_duration(
+                        travel_matrix,
+                        previous_index,
+                        destination_index,
+                    )
+                    if travel_minutes is None:
+                        subset_failures.append(
+                            _failure(
+                                errand,
+                                "No travel route is available to this location.",
+                                "Choose another candidate location or recalculate the travel matrix.",
+                                len(ordered_stops),
+                                0,
+                                candidate,
+                            )
+                        )
+                        route_failed = True
+                        break
+
+                    transit_arrival = current_minute + travel_minutes
+                    arrival, close_minute = _service_window(
+                        transit_arrival,
+                        candidate["_open_minutes"],
+                        candidate["_close_minutes"],
+                    )
+                    service_minutes = float(
+                        errand.get("service_minutes", DEFAULT_SERVICE_MINUTES)
+                    )
+                    if not isfinite(service_minutes) or service_minutes < 0:
+                        raise ValueError(
+                            "Errand service_minutes must be finite and non-negative."
+                        )
+                    service_minutes = min(service_minutes, DEFAULT_SERVICE_MINUTES)
+                    departure = arrival + service_minutes
+                    if departure > close_minute:
+                        subset_failures.append(
+                            _failure(
+                                errand,
+                                "The errand cannot be completed before the location closes.",
+                                "Choose an earlier departure or another location with later hours.",
+                                len(ordered_stops),
+                                departure - close_minute,
+                                candidate,
+                            )
+                        )
+                        route_failed = True
+                        break
+
+                    if _category(travel_mode) in {"bike", "two_wheeler"}:
+                        rain_score += _rain_minutes(
+                            _schedule_datetime(schedule_date, current_minute),
+                            _schedule_datetime(schedule_date, transit_arrival),
+                            weather,
+                        )
+                    if candidate.get("exposure") == "outdoor":
+                        rain_score += _rain_minutes(
+                            _schedule_datetime(schedule_date, arrival),
+                            _schedule_datetime(schedule_date, departure),
+                            weather,
+                        )
+
+                    ordered_stops.append(
+                        {
+                            "errand": errand,
+                            "poi": {
+                                key: value
+                                for key, value in candidate.items()
+                                if not key.startswith("_")
+                            },
+                            "arrival_iso": _schedule_iso(
+                                schedule_date,
+                                arrival,
+                                schedule_timezone,
+                            ),
+                            "departure_iso": _schedule_iso(
+                                schedule_date,
+                                departure,
+                                schedule_timezone,
+                            ),
+                            "travel_time_minutes": travel_minutes,
+                            "service_minutes": service_minutes,
+                        }
+                    )
+                    total_minutes += departure - current_minute
+                    current_minute = departure
+                    previous_index = destination_index
+
+                if route_failed:
+                    continue
+
+                return_leg = _matrix_duration(
                     travel_matrix,
                     previous_index,
-                    destination_index,
+                    0,
                 )
-                if travel_minutes is None:
-                    failures.append(
+                if return_leg is None:
+                    last_errand_index, last_candidate = route[-1]
+                    subset_failures.append(
                         _failure(
-                            errand,
-                            "No travel route is available to this location.",
-                            "Choose another candidate location or recalculate the travel matrix.",
+                            errand_items[last_errand_index],
+                            "No return route to the origin is available.",
+                            "Choose a location with a reachable return route or recalculate the travel matrix.",
                             len(ordered_stops),
                             0,
-                            candidate,
+                            last_candidate,
                         )
                     )
-                    route_failed = True
-                    break
+                    continue
 
-                arrival = current_time + timedelta(minutes=travel_minutes)
-                service_minutes = float(
-                    errand.get("service_minutes", DEFAULT_SERVICE_MINUTES)
-                )
-                if not isfinite(service_minutes) or service_minutes < 0:
-                    raise ValueError(
-                        "Errand service_minutes must be finite and non-negative."
-                    )
-                departure = arrival + timedelta(minutes=service_minutes)
-                close_time = _close_datetime(candidate["close_time"], schedule_start)
-                if departure > close_time:
-                    failures.append(
+                return_arrival = current_minute + return_leg
+                if return_arrival > deadline_minutes:
+                    last_errand_index, last_candidate = route[-1]
+                    subset_failures.append(
                         _failure(
-                            errand,
-                            "The errand cannot be completed before the location closes.",
-                            "Choose an earlier departure or another location with later hours.",
+                            errand_items[last_errand_index],
+                            "The route, including the return leg to the origin, misses the deadline.",
+                            "Leave earlier, reduce the errands, or choose closer locations.",
                             len(ordered_stops),
-                            (departure - close_time).total_seconds() / 60,
-                            candidate,
+                            return_arrival - deadline_minutes,
+                            last_candidate,
                         )
                     )
-                    route_failed = True
-                    break
+                    continue
 
-                if _category(travel_mode) == "bike":
-                    rain_score += _rain_minutes(current_time, arrival, weather)
-                if candidate.get("exposure") == "outdoor":
-                    rain_score += _rain_minutes(arrival, departure, weather)
-
-                ordered_stops.append(
-                    {
-                        "errand": errand,
-                        "poi": {
-                            key: value
-                            for key, value in candidate.items()
-                            if not key.startswith("_")
-                        },
-                        "arrival_iso": arrival.isoformat(),
-                        "departure_iso": departure.isoformat(),
-                        "travel_time_minutes": travel_minutes,
-                        "service_minutes": service_minutes,
-                    }
-                )
-                total_minutes += travel_minutes + service_minutes
-                current_time = departure
-                previous_index = destination_index
-
-            if route_failed:
-                continue
-
-            return_leg = _matrix_duration(
-                travel_matrix,
-                previous_index,
-                origin_index,
-            )
-            if return_leg is None:
-                last_errand, last_candidate = route[-1]
-                failures.append(
-                    _failure(
-                        last_errand,
-                        "No return route to the origin is available.",
-                        "Choose a location with a reachable return route or recalculate the travel matrix.",
-                        len(ordered_stops),
-                        0,
-                        last_candidate,
+                if _category(travel_mode) in {"bike", "two_wheeler"}:
+                    rain_score += _rain_minutes(
+                        _schedule_datetime(schedule_date, current_minute),
+                        _schedule_datetime(schedule_date, return_arrival),
+                        weather,
                     )
-                )
-                continue
+                total_with_return = total_minutes + return_leg
+                result = {
+                    "status": "FEASIBLE",
+                    "ordered_stops": ordered_stops,
+                    "return_leg_mins": return_leg,
+                    "total_mins": total_with_return,
+                    "deadline_margin_mins": deadline_minutes - return_arrival,
+                    "rain_exposure_score": rain_score,
+                    "max_rain_prob": max_rain_probability,
+                }
+                objective = (total_with_return + rain_score, total_with_return)
+                if best is None or objective < best["_objective"]:
+                    result["_objective"] = objective
+                    best = result
 
-            return_arrival = current_time + timedelta(minutes=return_leg)
-            if return_arrival > deadline:
-                last_errand, last_candidate = route[-1]
-                failures.append(
-                    _failure(
-                        last_errand,
-                        "The route, including the return leg to the origin, misses the deadline.",
-                        "Leave earlier, reduce the errands, or choose closer locations.",
-                        len(ordered_stops),
-                        (return_arrival - deadline).total_seconds() / 60,
-                        last_candidate,
-                    )
-                )
-                continue
+        if best is not None:
+            best.pop("_objective")
+        return best, subset_failures
 
-            if _category(travel_mode) == "bike":
-                rain_score += _rain_minutes(current_time, return_arrival, weather)
-            total_with_return = total_minutes + return_leg
-            result = {
-                "status": "FEASIBLE",
-                "ordered_stops": ordered_stops,
-                "return_leg_mins": return_leg,
-                "total_mins": total_with_return,
-                "deadline_margin_mins": (
-                    deadline - return_arrival
-                ).total_seconds() / 60,
-                "rain_exposure_score": rain_score,
-                "max_rain_prob": max_rain_probability,
-            }
-            objective = (total_with_return + rain_score, total_with_return)
-            if best is None or objective < best["_objective"]:
-                result["_objective"] = objective
-                best = result
-
-    if best is not None:
-        best.pop("_objective")
-        best["dropped_errands"] = dropped_optional
-        return best
-
-    optional_errands = [
-        errand for errand in active_errands if errand.get("optional", False)
-    ]
-    if optional_errands:
-        dropped = min(
-            optional_errands,
-            key=lambda errand: int(errand.get("priority", 0)),
-        )
-        remaining_errands = [
-            errand
-            for errand in active_errands
-            if errand.get("item_id") != dropped.get("item_id")
-        ]
-        result = verify_and_solve_itinerary(
-            origin,
-            remaining_errands,
-            candidate_pois,
-            travel_matrix,
-            weather_windows,
-            departure_iso,
-            deadline_iso,
-            travel_mode,
-        )
-        if result.get("status") == "FEASIBLE":
-            result["dropped_errands"] = [
-                *dropped_optional,
-                *result.get("dropped_errands", []),
-                dropped,
+    available_indices = list(choices_by_errand)
+    priority_order = sorted(
+        available_indices,
+        key=lambda index: (
+            int(errand_items[index].get("priority", 0)),
+            index,
+        ),
+    )
+    closest_failure = _closest_failure(failures)
+    unavailable_set = set(unavailable)
+    for drop_count in range(len(available_indices) + 1):
+        for dropped_available in combinations(priority_order, drop_count):
+            dropped_indices = unavailable_set | set(dropped_available)
+            kept_indices = [
+                index
+                for index in available_indices
+                if index not in dropped_indices
             ]
+            result, subset_failures = evaluate_subset(kept_indices)
+            failures.extend(subset_failures)
+            candidate_failure = _closest_failure(subset_failures)
+            if candidate_failure is not None and (
+                closest_failure is None
+                or (
+                    candidate_failure["_completed_stops"],
+                    -candidate_failure["_violation_minutes"],
+                )
+                > (
+                    closest_failure["_completed_stops"],
+                    -closest_failure["_violation_minutes"],
+                )
+            ):
+                closest_failure = candidate_failure
+            if result is None:
+                continue
+
+            dropped_errands = [
+                errand_items[index]
+                for index in range(len(errand_items))
+                if index in dropped_indices
+            ]
+            infeasible_reason = None
+            if dropped_errands:
+                reasons: list[str] = []
+                if unavailable:
+                    unavailable_names = ", ".join(
+                        str(
+                            errand_items[index].get("name")
+                            or errand_items[index].get("category")
+                        )
+                        for index in unavailable
+                    )
+                    reasons.append(
+                        f"No open candidate POIs matched: {unavailable_names}."
+                    )
+                dropped_due_to_constraints = [
+                    errand_items[index] for index in dropped_available
+                ]
+                if dropped_due_to_constraints:
+                    dropped_names = ", ".join(
+                        str(errand.get("name") or errand.get("category"))
+                        for errand in dropped_due_to_constraints
+                    )
+                    deadline_failure = any(
+                        "deadline" in failure["failure_reason"].lower()
+                        for failure in failures
+                    )
+                    if deadline_failure:
+                        reasons.append(
+                            "The full errand set could not meet the hard deadline; "
+                            f"dropped lower-priority errands: {dropped_names}."
+                        )
+                    else:
+                        reasons.append(
+                            "The full errand set was infeasible; "
+                            f"dropped lower-priority errands: {dropped_names}."
+                        )
+                infeasible_reason = " ".join(reasons)
+                result["status"] = "DEGRADED"
+            result["dropped_errands"] = dropped_errands
+            result["infeasible_reason"] = infeasible_reason
+            result["failure_reason"] = infeasible_reason
+            if closest_failure is not None:
+                result["bottleneck_stop"] = {
+                    key: value
+                    for key, value in closest_failure["bottleneck_stop"].items()
+                    if value is not None
+                }
+                result["suggested_action"] = closest_failure["suggested_action"]
             return result
 
-    if not failures:
-        first_errand = errand_items[0]
-        failures.append(
-            _failure(
-                first_errand,
-                "No unique POI assignment is available for all errands.",
-                "Search for additional locations or remove a duplicate errand.",
-                0,
-                0,
-            )
-        )
-
-    closest_failure = max(
-        failures,
-        key=lambda failure: (
-            failure["_completed_stops"],
-            -failure["_violation_minutes"],
-        ),
+    first_errand = errand_items[0]
+    failure_reason = (
+        closest_failure["failure_reason"]
+        if closest_failure
+        else "No feasible itinerary was found."
     )
     return {
         "status": "INFEASIBLE",
-        **{
-            key: value
-            for key, value in closest_failure.items()
-            if not key.startswith("_")
-        },
+        "ordered_stops": [],
+        "dropped_errands": [],
+        "total_mins": 0.0,
+        "return_leg_mins": 0.0,
+        "deadline_margin_mins": 0.0,
+        "rain_exposure_score": 0.0,
+        "max_rain_prob": max_rain_probability,
+        "bottleneck_stop": (
+            {
+                key: value
+                for key, value in closest_failure["bottleneck_stop"].items()
+                if value is not None
+            }
+            if closest_failure
+            else {
+                "item_id": first_errand.get("item_id"),
+                "name": first_errand.get("name"),
+                "category": first_errand.get("category"),
+            }
+        ),
+        "failure_reason": failure_reason,
+        "infeasible_reason": failure_reason,
+        "suggested_action": (
+            closest_failure["suggested_action"]
+            if closest_failure
+            else "Review the itinerary constraints and candidate POIs."
+        ),
     }

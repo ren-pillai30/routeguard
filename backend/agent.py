@@ -109,10 +109,9 @@ to 7000m and then 9000m. If a stop would close before the visit can finish,
 search expanded-radius alternatives for that category. At precipitation
 probability of 40% or greater, investigate covered places first. On constraint
 conflict, search closer corridor alternatives first; if still infeasible, drop
-the lowest-priority optional errand and re-run the solver. Never drop a required
-errand. Allow the solver to omit an optional errand when its category has no
-open candidates or no feasible stop. Fetch route GeoJSON with
-fetch_route_geometry before finalizing a feasible itinerary. Explain actions
+the lowest-priority errand or any errand with no open candidate POI, then
+re-run the solver for the largest feasible subset. Fetch route GeoJSON with
+fetch_route_geometry before finalizing a feasible or degraded itinerary. Explain actions
 with concise rationale, not hidden
 reasoning. Batch independent function calls in one turn instead of making one
 tool call per iteration. For initial planning with an origin_query, Turn 1 must
@@ -124,7 +123,7 @@ with a known origin, issue that batch immediately. When those results are
 available, call get_travel_matrix with candidate_ids,
 then verify_and_solve_itinerary with its matrix_id. Candidate, weather, and
 matrix data are retained in backend working memory. If the solver reports
-FEASIBLE, call fetch_route_geometry next and finalize immediately after it
+FEASIBLE or DEGRADED, call fetch_route_geometry next and finalize immediately after it
 succeeds. Use tool result statuses and IDs as authoritative. Pass matrix_id
 from get_travel_matrix to the solver; do not resend candidate lists, weather
 windows, or matrix values. Pass route_id from the
@@ -439,6 +438,11 @@ def _summary(result: Any) -> str:
             return (
                 f"status={result['status']}; "
                 f"ids={result_ids}"
+                + (
+                    f"; infeasible_reason={result['infeasible_reason']}"
+                    if result.get("infeasible_reason")
+                    else ""
+                )
             )
         if "lat" in result and "lon" in result:
             return (
@@ -459,10 +463,14 @@ def _summary(result: Any) -> str:
 def _candidate_list(state: SessionState) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for group in state.working_memory.get("candidate_pois", {}).values():
+    for category, group in state.working_memory.get("candidate_pois", {}).items():
         for candidate in group:
             if candidate["poi_id"] not in seen:
-                candidates.append(dict(candidate))
+                normalized = dict(candidate)
+                normalized["category"] = _category(
+                    str(normalized.get("category") or category)
+                )
+                candidates.append(normalized)
                 seen.add(candidate["poi_id"])
     return candidates
 
@@ -1083,6 +1091,7 @@ class ReActAgentRunner:
         state.working_memory["last_solver_result"] = {
             "status": result.get("status"),
             "failure_reason": result.get("failure_reason"),
+            "infeasible_reason": result.get("infeasible_reason"),
             "bottleneck_stop": result.get("bottleneck_stop"),
             "total_mins": result.get("total_mins"),
         }
@@ -1167,12 +1176,12 @@ class ReActAgentRunner:
             ErrandItem.model_validate(errand)
             for errand in memory.get("dropped_errands", [])
         ]
-        if result.get("status") != "FEASIBLE":
+        if result.get("status") not in {"FEASIBLE", "DEGRADED"}:
             state.plan = ItineraryPlan(
                 status="INFEASIBLE",
                 total_duration_minutes=0,
                 dropped_items=dropped,
-                advisory=result.get("failure_reason"),
+                advisory=result.get("infeasible_reason") or result.get("failure_reason"),
                 origin=memory.get("origin"),
                 departure_iso=memory.get("departure_iso"),
                 deadline_iso=memory.get("deadline_iso"),
@@ -1296,7 +1305,7 @@ class ReActAgentRunner:
                 "status": result.get("status", "INFEASIBLE"),
                 "route_id": (
                     f"route:{state.session_id[:8]}"
-                    if result.get("status") == "FEASIBLE"
+                    if result.get("status") in {"FEASIBLE", "DEGRADED"}
                     else None
                 ),
                 "candidate_ids": [
@@ -1313,13 +1322,14 @@ class ReActAgentRunner:
                 "rain_exposure_score": result.get("rain_exposure_score"),
                 "max_rain_prob": result.get("max_rain_prob"),
                 "failure_reason": result.get("failure_reason"),
+                "infeasible_reason": result.get("infeasible_reason"),
                 "bottleneck_stop": result.get("bottleneck_stop"),
                 "suggested_action": result.get("suggested_action"),
             }
         if name == "fetch_route_geometry":
             solver_result = state.working_memory.get("solver_result", {})
             route_id = f"route:{state.session_id[:8]}"
-            if solver_result.get("status") != "FEASIBLE":
+            if solver_result.get("status") not in {"FEASIBLE", "DEGRADED"}:
                 return {
                     "tool_id": name,
                     "status": "blocked",
@@ -1540,6 +1550,7 @@ class ReActAgentRunner:
             },
             "failure_reason": reason,
             "suggested_action": suggested_action,
+            "infeasible_reason": reason,
             "ordered_stops": [],
             "return_leg_mins": 0.0,
             "total_mins": 0.0,
@@ -1551,6 +1562,7 @@ class ReActAgentRunner:
         memory["last_solver_result"] = {
             "status": result["status"],
             "failure_reason": reason,
+            "infeasible_reason": reason,
             "bottleneck_stop": result["bottleneck_stop"],
             "total_mins": 0.0,
         }
@@ -1629,16 +1641,11 @@ class ReActAgentRunner:
             memory["last_solver_result"] = {
                 "status": result.get("status"),
                 "failure_reason": result.get("failure_reason"),
+                "infeasible_reason": result.get("infeasible_reason"),
                 "bottleneck_stop": result.get("bottleneck_stop"),
                 "total_mins": result.get("total_mins"),
             }
             self._build_plan(state)
-        elif state.plan is None and not candidates:
-            self._set_fallback_infeasible(
-                state,
-                "No candidate locations are available for the requested errands.",
-                "Search for open locations in each errand category.",
-            )
         elif state.plan is None and memory.get("origin") is None:
             self._set_fallback_infeasible(
                 state,
@@ -1709,10 +1716,11 @@ class ReActAgentRunner:
             memory["last_solver_result"] = {
                 "status": result.get("status"),
                 "failure_reason": result.get("failure_reason"),
+                "infeasible_reason": result.get("infeasible_reason"),
                 "bottleneck_stop": result.get("bottleneck_stop"),
                 "total_mins": result.get("total_mins"),
             }
-            if result.get("status") == "FEASIBLE":
+            if result.get("status") in {"FEASIBLE", "DEGRADED"}:
                 await self._ensure_geometry(state, iteration, result)
             self._build_plan(state)
 
