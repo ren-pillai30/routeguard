@@ -261,6 +261,7 @@ FUNCTION_DECLARATIONS = [
                 "items": _coordinate_schema,
             },
             "traffic_multiplier": {"type": "number"},
+            "travel_mode": {"type": "string"},
             "blocked_edges": {
                 "type": "array",
                 "items": {
@@ -300,7 +301,8 @@ FUNCTION_DECLARATIONS = [
             "ordered_coordinates": {
                 "type": "array",
                 "items": _coordinate_schema,
-            }
+            },
+            "travel_mode": {"type": "string"},
         },
         ["route_id"],
     ),
@@ -903,10 +905,17 @@ class ReActAgentRunner:
                 arguments.get("traffic_multiplier", 1.0),
             )
         )
+        travel_mode = str(
+            state.working_memory.get(
+                "travel_mode",
+                arguments.get("travel_mode", "bike"),
+            )
+        )
         matrix_args = {
             "coordinates": coordinates,
             "traffic_multiplier": multiplier,
             "blocked_edges": arguments.get("blocked_edges"),
+            "travel_mode": travel_mode,
         }
         matrix = await self._invoke(
             state,
@@ -921,6 +930,7 @@ class ReActAgentRunner:
             candidate["poi_id"] for candidate in candidates
         ]
         state.working_memory["matrix_traffic_multiplier"] = multiplier
+        state.working_memory["matrix_travel_mode"] = travel_mode
         return matrix
 
     def _solver_arguments(
@@ -993,6 +1003,8 @@ class ReActAgentRunner:
             memory.get("travel_matrix") is None
             or memory.get("matrix_poi_ids") != candidate_ids
             or memory.get("matrix_traffic_multiplier") != multiplier
+            or memory.get("matrix_travel_mode")
+            != memory.get("travel_mode", "bike")
         ):
             await self._get_matrix(
                 state,
@@ -1121,7 +1133,10 @@ class ReActAgentRunner:
             state,
             iteration,
             "fetch_route_geometry",
-            {"ordered_coordinates": coordinates},
+            {
+                "ordered_coordinates": coordinates,
+                "travel_mode": state.working_memory.get("travel_mode", "bike"),
+            },
             fetch_route_geometry,
         )
         state.working_memory["route_geometry"] = geometry
@@ -1327,7 +1342,10 @@ class ReActAgentRunner:
                     "coordinate_count": 0,
                 }
             coordinates = self._route_coordinates(state)
-            geometry_arguments = {"ordered_coordinates": coordinates}
+            geometry_arguments = {
+                "ordered_coordinates": coordinates,
+                "travel_mode": state.working_memory.get("travel_mode", "bike"),
+            }
             geometry = state.working_memory.get("route_geometry")
             if (
                 geometry is not None
@@ -1421,6 +1439,7 @@ class ReActAgentRunner:
                     candidate["poi_id"] for candidate in _candidate_list(state)
                 ],
                 "traffic_multiplier": memory.get("traffic_multiplier", 1.0),
+                "travel_mode": memory.get("travel_mode", "bike"),
             }
         elif name == "verify_and_solve_itinerary":
             context = {
@@ -1430,6 +1449,7 @@ class ReActAgentRunner:
                 ],
                 "matrix_poi_ids": memory.get("matrix_poi_ids", []),
                 "max_rain_probability": memory.get("max_rain_probability", 0.0),
+                "travel_mode": memory.get("travel_mode", "bike"),
             }
         elif name == "fetch_route_geometry":
             context = {
@@ -1438,7 +1458,8 @@ class ReActAgentRunner:
                     for stop in memory.get("solver_result", {}).get(
                         "ordered_stops", []
                     )
-                ]
+                ],
+                "travel_mode": memory.get("travel_mode", "bike"),
             }
         return json.dumps(
             {

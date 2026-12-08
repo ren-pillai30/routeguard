@@ -4,7 +4,7 @@ RouteGuard plans time-bounded errands and recovers routes when conditions change
 
 ## Architecture
 
-The agent uses `gemini-2.5-flash` with native function calling and records its work as:
+The agent uses `gemini-3.5-flash-lite` with native function calling and records its work as:
 
 ```text
 THINK -> TOOL_CALL -> OBSERVE -> REFLECT -> FINALIZE
