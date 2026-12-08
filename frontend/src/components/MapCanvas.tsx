@@ -13,6 +13,7 @@ import type { GeoJsonObject, LineString } from 'geojson'
 import { CloudRain, Clock3, Timer } from 'lucide-react'
 
 import type {
+  AlternativeRoute,
   Coordinate,
   ItineraryPlan,
   POICandidate,
@@ -25,7 +26,6 @@ interface InvalidatedPOI extends POICandidate {
 
 interface MapCanvasPlan extends ItineraryPlan {
   route_geojson?: unknown
-  deadline_buffer_minutes?: number | null
   deadline_margin_mins?: number | null
   max_rain_prob?: number | null
   evaluated_pois?: POICandidate[]
@@ -39,6 +39,9 @@ export interface MapCanvasProps {
   invalidatedPois?: InvalidatedPOI[]
   deadlineBufferMinutes?: number | null
   maxRainRiskPercent?: number | null
+  alternativeRoutes?: AlternativeRoute[]
+  selectedAlternativeRouteId?: string | null
+  onSelectAlternativeRoute?: (routeId: string) => void
 }
 
 const TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
@@ -292,6 +295,9 @@ export function MapCanvas({
   invalidatedPois,
   deadlineBufferMinutes,
   maxRainRiskPercent,
+  alternativeRoutes = [],
+  selectedAlternativeRouteId = null,
+  onSelectAlternativeRoute,
 }: MapCanvasProps) {
   const fitPlan = activePlan ?? previousPlan
   const origin = activePlan?.origin ?? previousPlan?.origin ?? null
@@ -303,7 +309,16 @@ export function MapCanvas({
     (poi) => !finalPoiIds.has(poi.poi_id),
   )
   const oldRoute = routeGeometry(previousPlan)
-  const activeRoute = routeGeometry(activePlan)
+  const primaryRoute = routeGeometry(activePlan)
+  const selectableRoutes = alternativeRoutes.filter(
+    (route) => route.route_id !== 'primary',
+  )
+  const alternativeRoute = selectableRoutes.find(
+    (route) => route.route_id === selectedAlternativeRouteId,
+  )
+  const selectedRoute = alternativeRoute
+    ? toLineString(alternativeRoute.polyline)
+    : null
   const buffer = deadlineBuffer(activePlan, deadlineBufferMinutes)
   const rainRisk = maxRainRisk(activePlan, maxRainRiskPercent)
 
@@ -356,9 +371,51 @@ export function MapCanvas({
               style={{ color: '#71717A', dashArray: '8, 8', weight: 3 }}
             />
           )}
-          {activeRoute && (
+          {selectedRoute && primaryRoute && (
             <GeoJSON
-              data={activeRoute}
+              data={primaryRoute}
+              style={{
+                color: '#64748B',
+                dashArray: '6, 8',
+                opacity: 0.65,
+                weight: 3,
+              }}
+            />
+          )}
+          {selectableRoutes.map((route, index) => {
+            const geometry = toLineString(route.polyline)
+            if (!geometry) {
+              return null
+            }
+            const isSelected = route.route_id === selectedAlternativeRouteId
+            return (
+              <GeoJSON
+                key={route.route_id}
+                data={geometry}
+                style={
+                  isSelected
+                    ? { color: '#10B981', weight: 4, opacity: 0.95 }
+                    : {
+                        color: index % 2 === 0 ? '#94A3B8' : '#F59E0B',
+                        dashArray: '7, 7',
+                        opacity: 0.7,
+                        weight: 3,
+                      }
+                }
+                eventHandlers={
+                  onSelectAlternativeRoute
+                    ? {
+                        click: () =>
+                          onSelectAlternativeRoute(route.route_id),
+                      }
+                    : undefined
+                }
+              />
+            )
+          })}
+          {!selectedRoute && primaryRoute && (
+            <GeoJSON
+              data={primaryRoute}
               style={{ color: '#10B981', weight: 4 }}
             />
           )}

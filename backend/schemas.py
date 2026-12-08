@@ -56,6 +56,7 @@ class ItineraryPlan(BaseModel):
     ]
     stops: list[ScheduledStop] = Field(default_factory=list)
     total_duration_minutes: float = Field(ge=0)
+    deadline_buffer_minutes: float | None = None
     route_geometry: dict[str, Any] | None = None
     dropped_items: list[ErrandItem] = Field(default_factory=list)
     advisory: str | None = None
@@ -83,6 +84,12 @@ class PlanRequest(BaseModel):
     start_time: datetime
     end_time: datetime
     travel_mode: str = "bike"
+    search_radius_km: float | None = Field(
+        default=None,
+        ge=0.5,
+        le=50,
+        allow_inf_nan=False,
+    )
 
     @model_validator(mode="after")
     def validate_request_source(self) -> PlanRequest:
@@ -100,11 +107,24 @@ class PlanRequest(BaseModel):
         return self
 
 
+class AlternativeRoute(BaseModel):
+    route_id: str
+    summary: str
+    duration_mins: float = Field(ge=0)
+    traffic_delay_mins: float = Field(ge=0)
+    distance_km: float = Field(ge=0)
+    polyline: dict[str, Any]
+
+
 class PlanResponse(BaseModel):
     plan: ItineraryPlan
     trace: list[TraceStep] = Field(default_factory=list)
     session_id: str
     agent_rationale: str
+    search_radius_km: float
+    traffic_delay_mins: float = Field(ge=0)
+    alternative_routes: list[AlternativeRoute] = Field(default_factory=list)
+    google_maps_url: str | None = None
 
 
 class DisruptRequest(BaseModel):

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import re
 from collections.abc import Mapping, Sequence
 from datetime import time
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -23,6 +25,8 @@ OVERPASS_ENDPOINTS = (OVERPASS_URL, *OVERPASS_FALLBACK_URLS)
 OVERPASS_CLIENT_TIMEOUT_SECONDS = 6.0
 OVERPASS_PRIMARY_BUDGET_SECONDS = 1.5
 OVERPASS_FALLBACK_BUDGET_SECONDS = 1.5
+TOMTOM_SEARCH_URL = "https://api.tomtom.com/search/2/search"
+TOMTOM_CLIENT_TIMEOUT_SECONDS = 8.0
 
 HOURS_PATTERN = re.compile(r"(?<!\d)(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})")
 TAG_KEY_PATTERN = re.compile(r"^[\w:.-]{1,80}$", re.UNICODE)
@@ -80,6 +84,11 @@ def _opening_times(
             else:
                 return opening_time, closing_time
     return "07:00", "22:00"
+
+
+def _minutes_since_midnight(value: str) -> int:
+    hours, minutes = value.split(":", 1)
+    return int(hours) * 60 + int(minutes)
 
 
 def _exposure(tags: Mapping[str, Any]) -> str:
@@ -183,12 +192,154 @@ def _name_pattern(search_query: str) -> str:
     return "|".join(re.escape(token) for token in unique_tokens[:8])
 
 
-def _viewbox(lat: float, lon: float) -> str:
-    west = max(-180.0, lon - 0.035)
-    north = min(90.0, lat + 0.035)
-    east = min(180.0, lon + 0.035)
-    south = max(-90.0, lat - 0.035)
+def _viewbox(lat: float, lon: float, radius_meters: int) -> str:
+    latitude_delta = radius_meters / 111_320
+    longitude_delta = min(
+        180.0,
+        radius_meters
+        / (111_320 * max(abs(math.cos(math.radians(lat))), 0.01)),
+    )
+    west = max(-180.0, lon - longitude_delta)
+    north = min(90.0, lat + latitude_delta)
+    east = min(180.0, lon + longitude_delta)
+    south = max(-90.0, lat - latitude_delta)
     return f"{west},{north},{east},{south}"
+
+
+def _search_bounds(
+    lat: float,
+    lon: float,
+    radius_meters: int,
+) -> tuple[float, float, float, float]:
+    west, north, east, south = (
+        float(value)
+        for value in _viewbox(lat, lon, radius_meters).split(",")
+    )
+    return south, north, west, east
+
+
+def _tomtom_candidates(
+    results: Sequence[Any],
+    lat: float,
+    lon: float,
+    radius_meters: int,
+    category: str,
+    search_query: str,
+    excluded_ids: set[str],
+) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for result in results:
+        if not isinstance(result, Mapping):
+            continue
+        poi_id_value = result.get("id")
+        position = result.get("position")
+        if poi_id_value is None or not isinstance(position, Mapping):
+            continue
+        try:
+            result_lat = float(position["lat"])
+            result_lon = float(position["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (
+            not math.isfinite(result_lat)
+            or not math.isfinite(result_lon)
+            or not -90 <= result_lat <= 90
+            or not -180 <= result_lon <= 180
+        ):
+            continue
+        poi_id = f"tomtom/{poi_id_value}"
+        if (
+            poi_id in excluded_ids
+            or str(poi_id_value) in excluded_ids
+            or poi_id in seen
+        ):
+            continue
+        poi = result.get("poi")
+        poi = poi if isinstance(poi, Mapping) else {}
+        address = result.get("address")
+        address = address if isinstance(address, Mapping) else {}
+        try:
+            distance_m = float(result.get("dist"))
+        except (TypeError, ValueError):
+            distance_m = _distance_meters(lat, lon, result_lat, result_lon)
+        if not math.isfinite(distance_m) or distance_m < 0:
+            distance_m = _distance_meters(lat, lon, result_lat, result_lon)
+        if distance_m > radius_meters:
+            continue
+        open_time, close_time = _opening_times(None)
+        candidates.append(
+            {
+                "poi_id": poi_id,
+                "name": str(
+                    poi.get("name")
+                    or address.get("freeform")
+                    or search_query
+                ),
+                "category": category,
+                "lat": result_lat,
+                "lon": result_lon,
+                "distance_m": distance_m,
+                "open_time": open_time,
+                "close_time": close_time,
+                "exposure": "covered",
+                "closed_override": False,
+                "is_covered": True,
+                "open_mins": _minutes_since_midnight(open_time),
+                "close_mins": _minutes_since_midnight(close_time),
+            }
+        )
+        seen.add(poi_id)
+    candidates.sort(key=lambda candidate: candidate["distance_m"])
+    return candidates
+
+
+async def _search_tomtom(
+    lat: float,
+    lon: float,
+    radius_meters: int,
+    category: str,
+    search_query: str,
+    excluded_ids: set[str],
+) -> tuple[list[dict[str, Any]], bool]:
+    api_key = os.getenv("TOMTOM_API_KEY", "").strip()
+    if not api_key:
+        return [], False
+    url = f"{TOMTOM_SEARCH_URL}/{quote(search_query, safe='')}.json"
+    try:
+        async with httpx.AsyncClient(
+            timeout=TOMTOM_CLIENT_TIMEOUT_SECONDS
+        ) as client:
+            response = await client.get(
+                url,
+                params={
+                    "key": api_key,
+                    "lat": lat,
+                    "lon": lon,
+                    "radius": radius_meters,
+                    "limit": 8,
+                },
+            )
+            payload = parse_json_response(response, "TomTom")
+    except (httpx.HTTPError, asyncio.TimeoutError, RuntimeError):
+        return [], False
+    if not isinstance(payload, Mapping) or not isinstance(
+        payload.get("results"),
+        list,
+    ):
+        return [], False
+    return (
+        _tomtom_candidates(
+            payload["results"],
+            lat,
+            lon,
+            radius_meters,
+            category,
+            search_query,
+            excluded_ids,
+        ),
+        True,
+    )
 
 
 async def _search_nominatim(
@@ -196,6 +347,7 @@ async def _search_nominatim(
     lon: float,
     category: str,
     search_query: str,
+    radius_meters: int,
     excluded_ids: set[str],
 ) -> list[dict[str, Any]]:
     try:
@@ -206,7 +358,7 @@ async def _search_nominatim(
                     "q": search_query,
                     "format": "jsonv2",
                     "limit": 20,
-                    "viewbox": _viewbox(lat, lon),
+                    "viewbox": _viewbox(lat, lon, radius_meters),
                     "bounded": 1,
                 },
                 headers={"User-Agent": USER_AGENT},
@@ -220,12 +372,7 @@ async def _search_nominatim(
 
     candidates: list[dict[str, Any]] = []
     seen: set[str] = set()
-    bounds = (
-        max(-90.0, lat - 0.035),
-        min(90.0, lat + 0.035),
-        max(-180.0, lon - 0.035),
-        min(180.0, lon + 0.035),
-    )
+    bounds = _search_bounds(lat, lon, radius_meters)
     for result in results:
         if not isinstance(result, Mapping):
             continue
@@ -238,6 +385,14 @@ async def _search_nominatim(
             bounds[0] <= result_lat <= bounds[1]
             and bounds[2] <= result_lon <= bounds[3]
         ):
+            continue
+        distance_m = _distance_meters(
+            lat,
+            lon,
+            result_lat,
+            result_lon,
+        )
+        if distance_m > radius_meters:
             continue
         osm_type = str(result.get("osm_type") or "place").lower()
         osm_id = result.get("osm_id") or result.get("place_id")
@@ -255,12 +410,7 @@ async def _search_nominatim(
                 "category": category,
                 "lat": result_lat,
                 "lon": result_lon,
-                "distance_m": _distance_meters(
-                    lat,
-                    lon,
-                    result_lat,
-                    result_lon,
-                ),
+                "distance_m": distance_m,
                 "open_time": "07:00",
                 "close_time": "22:00",
                 "exposure": "covered",
@@ -280,14 +430,19 @@ async def search_pois(
     closed_poi_ids: Sequence[str] | None = None,
     tag_pairs: Sequence[str] | None = None,
     search_query: str | None = None,
+    search_radius_km: float | None = None,
 ) -> dict[str, Any]:
+    if search_radius_km is not None:
+        if not math.isfinite(search_radius_km) or search_radius_km <= 0:
+            raise ValueError("search_radius_km must be a finite positive number.")
+        radius_meters = int(search_radius_km * 1000)
     normalized_category = re.sub(r"\s+", "_", category.strip().lower())
     query = (search_query or "").strip()
     tags = _validated_tag_pairs(tag_pairs)
-    if not normalized_category or not query or len(tags) < 2:
+    if not normalized_category or not query:
         return {
             "candidates": [],
-            "hint": "A search query and at least two valid OSM key=value tags are required.",
+            "hint": "A category and search query are required.",
         }
     if radius_meters <= 0:
         raise ValueError("radius_meters must be greater than zero.")
@@ -306,6 +461,7 @@ async def search_pois(
         round(lon, 3),
         normalized_category,
         radius_meters,
+        bool(os.getenv("TOMTOM_API_KEY", "").strip()),
         tuple(tags),
         query.casefold(),
         tuple(sorted(excluded_ids)),
@@ -314,8 +470,19 @@ async def search_pois(
     if cached is not None:
         return cached
 
-    candidates: list[dict[str, Any]] = []
-    service_available = False
+    candidates, service_available = await _search_tomtom(
+        lat,
+        lon,
+        radius_meters,
+        normalized_category,
+        query,
+        excluded_ids,
+    )
+    if len(candidates) >= 2:
+        result = {"candidates": candidates[:6]}
+        set_cached(cache_key, result)
+        return result
+
     try:
         async with httpx.AsyncClient(
             timeout=OVERPASS_CLIENT_TIMEOUT_SECONDS
@@ -359,7 +526,7 @@ async def search_pois(
                 except (httpx.HTTPError, asyncio.TimeoutError, RuntimeError):
                     continue
             if elements is not None:
-                candidates = _candidates_from_elements(
+                overpass_candidates = _candidates_from_elements(
                     elements,
                     lat,
                     lon,
@@ -367,8 +534,22 @@ async def search_pois(
                     query,
                     excluded_ids,
                 )
+                combined = {
+                    candidate["poi_id"]: candidate
+                    for candidate in candidates
+                }
+                combined.update(
+                    {
+                        candidate["poi_id"]: candidate
+                        for candidate in overpass_candidates
+                    }
+                )
+                candidates = sorted(
+                    combined.values(),
+                    key=lambda candidate: candidate["distance_m"],
+                )
     except httpx.HTTPError:
-        service_available = False
+        pass
 
     if len(candidates) < 2:
         fallback_candidates = await _search_nominatim(
@@ -376,6 +557,7 @@ async def search_pois(
             lon,
             normalized_category,
             query,
+            radius_meters,
             excluded_ids,
         )
         combined = {candidate["poi_id"]: candidate for candidate in candidates}

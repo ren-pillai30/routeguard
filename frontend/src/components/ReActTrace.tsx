@@ -4,12 +4,19 @@ import {
   ArrowUpRight,
   Clock3,
   CloudRain,
+  ExternalLink,
   GitCompareArrows,
   ListChecks,
   Timer,
+  TrafficCone,
 } from 'lucide-react'
 
-import type { DiffSummary, ScheduledStop, TraceStep } from '../types'
+import type {
+  AlternativeRoute,
+  DiffSummary,
+  ScheduledStop,
+  TraceStep,
+} from '../types'
 
 type TracePhase = TraceStep['phase']
 type Tab = 'trace' | 'itinerary'
@@ -34,6 +41,13 @@ export interface ReActTraceProps {
   stops: ItineraryStop[]
   diffSummary?: HealingDiffSummary | null
   rainRiskPercent?: number | null
+  hasPlan: boolean
+  trafficDelayMins: number | null
+  liveEtaMins: number | null
+  alternativeRoutes: AlternativeRoute[]
+  selectedAlternativeRouteId: string | null
+  onSelectAlternativeRoute: (routeId: string | null) => void
+  googleMapsUrl: string | null
 }
 
 const phaseStyles: Record<TracePhase, string> = {
@@ -58,6 +72,20 @@ function formatTime(value: string): string {
 
 function formatMinutes(value: number | null | undefined): string {
   return value == null ? '—' : `${Math.round(value)} mins`
+}
+
+function distinctRoutes(routes: AlternativeRoute[]): AlternativeRoute[] {
+  const signatures = new Set<string>()
+  return routes.filter((route) => {
+    const signature =
+      JSON.stringify(route.polyline.coordinates ?? route.polyline) ??
+      route.route_id
+    if (signatures.has(signature)) {
+      return false
+    }
+    signatures.add(signature)
+    return true
+  })
 }
 
 function formatPercentage(value: number | null | undefined): string {
@@ -217,6 +245,143 @@ function DiffCard({ diff }: { diff: HealingDiffSummary }) {
   )
 }
 
+function TrafficRoutesSection({
+  hasPlan,
+  trafficDelayMins,
+  liveEtaMins,
+  alternativeRoutes,
+  selectedAlternativeRouteId,
+  onSelectAlternativeRoute,
+  googleMapsUrl,
+  totalDwellMins,
+}: Pick<
+  ReActTraceProps,
+  | 'hasPlan'
+  | 'trafficDelayMins'
+  | 'liveEtaMins'
+  | 'alternativeRoutes'
+  | 'selectedAlternativeRouteId'
+  | 'onSelectAlternativeRoute'
+  | 'googleMapsUrl'
+> & { totalDwellMins: number }) {
+  const routeOptions = distinctRoutes(alternativeRoutes)
+  const hasDistinctRoutes = routeOptions.length >= 2
+  return (
+    <section className="rounded-xl border border-border bg-panel p-4">
+      <div className="flex items-center gap-2">
+        <TrafficCone aria-hidden="true" className="size-4 text-amber-300" />
+        <h3 className="text-sm font-semibold text-foreground">
+          Live Traffic &amp; Alternative Routes
+        </h3>
+      </div>
+
+      {hasDistinctRoutes ? (
+        <>
+          <div className="mt-3 grid grid-cols-2 gap-3">
+            <Metric
+              label="Active route ETA"
+              value={hasPlan ? formatMinutes(liveEtaMins) : '—'}
+              icon={<Clock3 aria-hidden="true" className="size-4" />}
+            />
+            <Metric
+              label="Traffic delay"
+              value={
+                hasPlan && trafficDelayMins != null
+                  ? `+${Math.round(trafficDelayMins)} mins traffic`
+                  : '—'
+              }
+              icon={<TrafficCone aria-hidden="true" className="size-4" />}
+            />
+          </div>
+          <div className="mt-4 space-y-2">
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-muted">
+              Route options
+            </h4>
+            {routeOptions.map((route, index) => {
+              const isPrimary = route.route_id === 'primary'
+              const isSelected = isPrimary
+                ? selectedAlternativeRouteId == null
+                : route.route_id === selectedAlternativeRouteId
+              return (
+                <button
+                  key={route.route_id}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() =>
+                    onSelectAlternativeRoute(
+                      isPrimary || isSelected ? null : route.route_id,
+                    )
+                  }
+                  className={`w-full rounded-lg border p-3 text-left transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-400 ${
+                    isSelected
+                      ? 'border-emerald-400/40 bg-emerald-400/[0.08]'
+                      : index % 2 === 0
+                        ? 'border-slate-400/20 bg-slate-400/[0.04] hover:border-slate-300/40'
+                        : 'border-amber-400/20 bg-amber-400/[0.04] hover:border-amber-300/40'
+                  }`}
+                >
+                  <span className="flex items-center justify-between gap-3">
+                    <span className="min-w-0 truncate text-sm font-medium text-foreground">
+                      {isPrimary
+                        ? 'Route 1 (Fastest)'
+                        : `Route ${index + 1} (Alternative)`}
+                    </span>
+                    {isSelected && (
+                      <span className="shrink-0 rounded-full bg-emerald-400/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-200">
+                        Active
+                      </span>
+                    )}
+                  </span>
+                  <span className="mt-1 block truncate text-xs text-muted">
+                    {route.summary}
+                  </span>
+                  <span className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted">
+                    <span>
+                      ETA{' '}
+                      {formatMinutes(route.duration_mins + totalDwellMins)}
+                    </span>
+                    <span>{route.distance_km.toFixed(1)} km</span>
+                    <span>
+                      +{Math.round(route.traffic_delay_mins)} mins traffic
+                    </span>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </>
+      ) : (
+        <div className="mt-3 flex min-h-10 items-center justify-between gap-3">
+          <span className="text-sm text-muted">
+            Active route ETA: {hasPlan ? formatMinutes(liveEtaMins) : '—'}
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-400/25 bg-amber-400/10 px-3 py-1.5 text-xs font-medium text-amber-100">
+            <TrafficCone aria-hidden="true" className="size-3.5" />
+            {hasPlan && trafficDelayMins != null
+              ? `+${Math.round(trafficDelayMins)} mins traffic`
+              : 'Traffic delay unavailable'}
+          </span>
+        </div>
+      )}
+
+      <a
+        href={googleMapsUrl ?? undefined}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-disabled={!googleMapsUrl}
+        className={`mt-4 flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-sm font-semibold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-400 ${
+          googleMapsUrl
+            ? 'border-violet-300/30 bg-violet-300/10 text-violet-100 hover:bg-violet-300/15'
+            : 'pointer-events-none border-border bg-background text-muted opacity-50'
+        }`}
+      >
+        <ExternalLink aria-hidden="true" className="size-4" />
+        Open in Google Maps
+      </a>
+    </section>
+  )
+}
+
 function StopCard({
   stop,
   index,
@@ -329,8 +494,23 @@ export function ReActTrace({
   stops,
   diffSummary,
   rainRiskPercent,
+  hasPlan,
+  trafficDelayMins,
+  liveEtaMins,
+  alternativeRoutes,
+  selectedAlternativeRouteId,
+  onSelectAlternativeRoute,
+  googleMapsUrl,
 }: ReActTraceProps) {
   const [activeTab, setActiveTab] = useState<Tab>('trace')
+  const totalDwellMins = stops.reduce((total, stop) => {
+    const arrival = new Date(stop.arrival_iso).getTime()
+    const departure = new Date(stop.departure_iso).getTime()
+    if (!Number.isFinite(arrival) || !Number.isFinite(departure)) {
+      return total
+    }
+    return total + Math.max(0, (departure - arrival) / 60_000)
+  }, 0)
 
   return (
     <section className="flex h-full min-h-0 flex-col bg-background text-foreground">
@@ -399,6 +579,16 @@ export function ReActTrace({
           aria-labelledby="verified-itinerary-tab"
           className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4"
         >
+          <TrafficRoutesSection
+            hasPlan={hasPlan}
+            trafficDelayMins={trafficDelayMins}
+            liveEtaMins={liveEtaMins}
+            alternativeRoutes={alternativeRoutes}
+            selectedAlternativeRouteId={selectedAlternativeRouteId}
+            onSelectAlternativeRoute={onSelectAlternativeRoute}
+            googleMapsUrl={googleMapsUrl}
+            totalDwellMins={totalDwellMins}
+          />
           {diffSummary && <DiffCard diff={diffSummary} />}
           {stops.map((stop, index) => (
             <StopCard

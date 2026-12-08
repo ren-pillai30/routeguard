@@ -11,12 +11,15 @@ import {
 import { createPlan, injectDisruption } from './api'
 import {
   ChaosPanel,
+  MAX_SEARCH_RADIUS_KM,
+  MIN_SEARCH_RADIUS_KM,
   type ChaosPanelForm,
   type DisruptionType,
 } from './components/ChaosPanel'
 import { MapCanvas } from './components/MapCanvas'
 import { ReActTrace } from './components/ReActTrace'
 import type {
+  AlternativeRoute,
   DiffSummary,
   ItineraryPlan,
   PlanRequest,
@@ -34,6 +37,19 @@ function localDateTime(time: string, date = new Date()): Date {
   return value
 }
 
+function manualSearchRadius(value: number): number {
+  if (
+    !Number.isFinite(value) ||
+    value < MIN_SEARCH_RADIUS_KM ||
+    value > MAX_SEARCH_RADIUS_KM
+  ) {
+    throw new Error(
+      `Search radius must be between ${MIN_SEARCH_RADIUS_KM} and ${MAX_SEARCH_RADIUS_KM} km.`,
+    )
+  }
+  return value
+}
+
 function createPlanRequest(form: ChaosPanelForm): PlanRequest {
   const now = new Date()
   const departure = localDateTime(form.departureTime, now)
@@ -46,12 +62,52 @@ function createPlanRequest(form: ChaosPanelForm): PlanRequest {
     start_time: departure.toISOString(),
     end_time: deadline.toISOString(),
     travel_mode: form.travelMode,
+    ...(form.autoSearchRadius
+      ? {}
+      : { search_radius_km: manualSearchRadius(form.searchRadiusKm) }),
   }
+}
+
+function googleMapsUrlForPlan(plan: ItineraryPlan): string | null {
+  if (!plan.origin) {
+    return null
+  }
+  const origin = `${plan.origin.lat},${plan.origin.lon}`
+  const waypoints = plan.stops
+    .map((stop) => `${stop.poi.lat},${stop.poi.lon}`)
+    .join('|')
+  const mode = plan.travel_mode.toLowerCase().replace(/[- ]/g, '_')
+  const travelMode =
+    mode === 'bike' || mode === 'two_wheeler' || mode === 'motorcycle'
+      ? 'two-wheeler'
+      : 'driving'
+  return `https://www.google.com/maps/dir/?api=1&origin=${origin}&destination=${origin}&waypoints=${waypoints}&travelmode=${travelMode}`
 }
 
 function rainRisk(plan: ItineraryPlan | null): number | null {
   const match = plan?.advisory?.match(/(\d+(?:\.\d+)?)%/)
   return match ? Number(match[1]) : null
+}
+
+function estimatedPlanDuration(
+  plan: ItineraryPlan | null,
+  routeDurationMins: number | null,
+): number | null {
+  if (!plan) {
+    return null
+  }
+  if (routeDurationMins == null) {
+    return plan.total_duration_minutes
+  }
+  const serviceDurationMins = plan.stops.reduce((total, stop) => {
+    const arrival = new Date(stop.arrival_iso).getTime()
+    const departure = new Date(stop.departure_iso).getTime()
+    if (!Number.isFinite(arrival) || !Number.isFinite(departure)) {
+      return total
+    }
+    return total + Math.max(0, (departure - arrival) / 60_000)
+  }, 0)
+  return routeDurationMins + serviceDurationMins
 }
 
 function disruptionLabel(type: DisruptionType): string {
@@ -72,6 +128,15 @@ function App() {
   const [trace, setTrace] = useState<TraceStep[]>([])
   const [diffSummary, setDiffSummary] = useState<DiffSummary | null>(null)
   const [rationale, setRationale] = useState('')
+  const [resolvedSearchRadiusKm, setResolvedSearchRadiusKm] =
+    useState<number | null>(null)
+  const [trafficDelayMins, setTrafficDelayMins] = useState<number | null>(null)
+  const [alternativeRoutes, setAlternativeRoutes] = useState<AlternativeRoute[]>(
+    [],
+  )
+  const [selectedAlternativeRouteId, setSelectedAlternativeRouteId] =
+    useState<string | null>(null)
+  const [googleMapsUrl, setGoogleMapsUrl] = useState<string | null>(null)
   const [isLoading, setIsLoading] = useState(false)
   const [activeDisruption, setActiveDisruption] =
     useState<DisruptionType | null>(null)
@@ -83,12 +148,17 @@ function App() {
     setError(null)
     setPreviousPlan(null)
     setDiffSummary(null)
+    setSelectedAlternativeRouteId(null)
     try {
       const response = await createPlan(createPlanRequest(form))
       setSessionId(response.session_id)
       setActivePlan(response.plan)
       setTrace(response.trace)
       setRationale(response.agent_rationale)
+      setResolvedSearchRadiusKm(response.search_radius_km)
+      setTrafficDelayMins(response.traffic_delay_mins)
+      setAlternativeRoutes(response.alternative_routes)
+      setGoogleMapsUrl(response.google_maps_url)
     } catch (requestError) {
       setError(messageFromError(requestError))
       throw requestError
@@ -122,6 +192,10 @@ function App() {
       setTrace(response.recovery_trace)
       setDiffSummary(response.diff_summary)
       setRationale(response.agent_rationale)
+      setTrafficDelayMins(null)
+      setAlternativeRoutes([])
+      setSelectedAlternativeRouteId(null)
+      setGoogleMapsUrl(googleMapsUrlForPlan(response.updated_plan))
     } catch (requestError) {
       setError(messageFromError(requestError))
       throw requestError
@@ -138,6 +212,15 @@ function App() {
     : activePlan
       ? 'SYSTEM LIVE'
       : 'AWAITING ROUTE'
+  const selectedAlternativeRoute = alternativeRoutes.find(
+    (route) => route.route_id === selectedAlternativeRouteId,
+  )
+  const liveEtaMins = estimatedPlanDuration(
+    activePlan,
+    selectedAlternativeRoute?.duration_mins ?? null,
+  )
+  const activeTrafficDelayMins =
+    selectedAlternativeRoute?.traffic_delay_mins ?? trafficDelayMins
 
   return (
     <div className="flex h-screen min-h-0 flex-col overflow-hidden bg-[#09090B] text-zinc-100">
@@ -189,6 +272,7 @@ function App() {
         <div className="min-h-[560px] overflow-y-auto border-b border-[#27272A] bg-[#09090B] lg:min-h-0 lg:border-b-0 lg:border-r">
           <ChaosPanel
             hasActivePlan={activePlan !== null && sessionId !== null}
+            resolvedSearchRadiusKm={resolvedSearchRadiusKm}
             onGenerateRoute={handleGenerateRoute}
             onInjectDisruption={handleInjectDisruption}
           />
@@ -199,6 +283,9 @@ function App() {
             activePlan={activePlan}
             previousPlan={previousPlan}
             maxRainRiskPercent={rainRisk(activePlan)}
+            alternativeRoutes={alternativeRoutes}
+            selectedAlternativeRouteId={selectedAlternativeRouteId}
+            onSelectAlternativeRoute={setSelectedAlternativeRouteId}
           />
         </div>
 
@@ -208,6 +295,13 @@ function App() {
             stops={activePlan?.stops ?? []}
             diffSummary={diffSummary}
             rainRiskPercent={rainRisk(activePlan)}
+            hasPlan={activePlan !== null}
+            trafficDelayMins={activeTrafficDelayMins}
+            liveEtaMins={liveEtaMins}
+            alternativeRoutes={alternativeRoutes}
+            selectedAlternativeRouteId={selectedAlternativeRouteId}
+            onSelectAlternativeRoute={setSelectedAlternativeRouteId}
+            googleMapsUrl={googleMapsUrl}
           />
         </div>
       </main>

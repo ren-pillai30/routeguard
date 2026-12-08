@@ -19,15 +19,19 @@ export interface ChaosPanelForm {
   departureTime: string
   deadlineTime: string
   travelMode: TravelMode
+  autoSearchRadius: boolean
+  searchRadiusKm: number
 }
 
 export interface ChaosPanelProps {
   hasActivePlan: boolean
+  resolvedSearchRadiusKm: number | null
   onGenerateRoute: (form: ChaosPanelForm) => Promise<void> | void
   onInjectDisruption: (type: DisruptionType) => Promise<void> | void
 }
 
-interface DemoPreset extends ChaosPanelForm {
+interface DemoPreset
+  extends Omit<ChaosPanelForm, 'autoSearchRadius' | 'searchRadiusKm'> {
   name: string
 }
 
@@ -58,6 +62,10 @@ const demoPresets: DemoPreset[] = [
   },
 ]
 
+export const MIN_SEARCH_RADIUS_KM = 1
+export const MAX_SEARCH_RADIUS_KM = 15
+const SEARCH_RADIUS_STEP_KM = 0.5
+
 const disruptionCards = [
   {
     type: 'rain_surge',
@@ -85,6 +93,7 @@ function getErrorMessage(error: unknown): string {
 
 export function ChaosPanel({
   hasActivePlan,
+  resolvedSearchRadiusKm,
   onGenerateRoute,
   onInjectDisruption,
 }: ChaosPanelProps) {
@@ -93,6 +102,8 @@ export function ChaosPanel({
     departureTime: '',
     deadlineTime: '',
     travelMode: 'bike',
+    autoSearchRadius: true,
+    searchRadiusKm: 5,
   })
   const [isGenerating, setIsGenerating] = useState(false)
   const [activeDisruption, setActiveDisruption] =
@@ -105,6 +116,8 @@ export function ChaosPanel({
       departureTime: preset.departureTime,
       deadlineTime: preset.deadlineTime,
       travelMode: preset.travelMode,
+      autoSearchRadius: true,
+      searchRadiusKm: 5,
     })
     setErrorMessage(null)
   }
@@ -223,6 +236,101 @@ export function ChaosPanel({
             </span>
           </label>
         </div>
+
+        <section className="space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-sm font-medium text-foreground">
+              Search Radius
+            </h2>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={form.autoSearchRadius}
+              onClick={() =>
+                updateForm('autoSearchRadius', !form.autoSearchRadius)
+              }
+              className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-400 ${
+                form.autoSearchRadius
+                  ? 'border-violet-300/40 bg-violet-300/10 text-violet-200'
+                  : 'border-border bg-panel text-muted hover:text-foreground'
+              }`}
+            >
+              Auto (Query)
+              <span
+                aria-hidden="true"
+                className={`relative h-4 w-7 rounded-full transition ${
+                  form.autoSearchRadius ? 'bg-violet-400' : 'bg-zinc-700'
+                }`}
+              >
+                <span
+                  className={`absolute top-0.5 size-3 rounded-full bg-white transition ${
+                    form.autoSearchRadius ? 'left-3.5' : 'left-0.5'
+                  }`}
+                />
+              </span>
+            </button>
+          </div>
+
+          <div className="rounded-xl border border-border bg-panel px-3 py-3">
+            <div className="flex items-center justify-between gap-3">
+              <label
+                htmlFor="search-radius-slider"
+                className="text-xs text-muted"
+              >
+                Manual radius
+              </label>
+              {form.autoSearchRadius && resolvedSearchRadiusKm != null && (
+                <span className="rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2.5 py-1 text-[10px] font-semibold text-emerald-200">
+                  Agent resolved: {resolvedSearchRadiusKm.toFixed(1)} km
+                </span>
+              )}
+            </div>
+            <div className="mt-3 flex items-center gap-3">
+              <input
+                id="search-radius-slider"
+                type="range"
+                min={MIN_SEARCH_RADIUS_KM}
+                max={MAX_SEARCH_RADIUS_KM}
+                step={SEARCH_RADIUS_STEP_KM}
+                value={form.searchRadiusKm}
+                disabled={form.autoSearchRadius}
+                onChange={(event) =>
+                  updateForm('searchRadiusKm', Number(event.target.value))
+                }
+                className="h-1.5 min-w-0 flex-1 cursor-pointer accent-violet-300 disabled:cursor-not-allowed disabled:opacity-40"
+              />
+              <label className="flex shrink-0 items-center gap-1.5">
+                <input
+                  aria-label="Manual search radius in kilometers"
+                  type="number"
+                  min={MIN_SEARCH_RADIUS_KM}
+                  max={MAX_SEARCH_RADIUS_KM}
+                  step={SEARCH_RADIUS_STEP_KM}
+                  value={form.searchRadiusKm}
+                  disabled={form.autoSearchRadius}
+                  onChange={(event) => {
+                    const value = event.currentTarget.valueAsNumber
+                    if (Number.isFinite(value)) {
+                      updateForm(
+                        'searchRadiusKm',
+                        Math.min(
+                          MAX_SEARCH_RADIUS_KM,
+                          Math.max(MIN_SEARCH_RADIUS_KM, value),
+                        ),
+                      )
+                    }
+                  }}
+                  className="w-16 rounded-lg border border-border bg-background px-2 py-1.5 text-right text-sm text-foreground outline-none focus:border-violet-400/70 disabled:cursor-not-allowed disabled:opacity-40"
+                />
+                <span className="text-xs text-muted">km</span>
+              </label>
+            </div>
+            <div className="mt-1 flex justify-between text-[10px] text-muted">
+              <span>{MIN_SEARCH_RADIUS_KM} km</span>
+              <span>{MAX_SEARCH_RADIUS_KM} km</span>
+            </div>
+          </div>
+        </section>
 
         <fieldset className="space-y-2">
           <legend className="text-sm font-medium text-foreground">

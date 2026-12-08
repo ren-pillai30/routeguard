@@ -47,6 +47,7 @@ export interface ItineraryPlan {
     | 'INFEASIBLE'
   stops: ScheduledStop[]
   total_duration_minutes: number
+  deadline_buffer_minutes: number | null
   route_geometry: Record<string, unknown> | null
   dropped_items: ErrandItem[]
   advisory: string | null
@@ -71,6 +72,7 @@ interface PlanRequestSchedule {
   start_time: string
   end_time: string
   travel_mode?: string
+  search_radius_km?: number
 }
 
 export type PlanRequest = PlanRequestSchedule &
@@ -92,6 +94,19 @@ export interface PlanResponse {
   trace: TraceStep[]
   session_id: string
   agent_rationale: string
+  search_radius_km: number
+  traffic_delay_mins: number
+  alternative_routes: AlternativeRoute[]
+  google_maps_url: string | null
+}
+
+export interface AlternativeRoute {
+  route_id: string
+  summary: string
+  duration_mins: number
+  traffic_delay_mins: number
+  distance_km: number
+  polyline: Record<string, unknown>
 }
 
 export interface DisruptRequest {

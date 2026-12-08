@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -24,7 +26,7 @@ from google.genai import types
 from pydantic import BaseModel, Field, field_validator
 
 from schemas import (
-    Coordinate,
+    AlternativeRoute,
     DiffSummary,
     DisruptRequest,
     DisruptResponse,
@@ -47,8 +49,15 @@ from tools import (
 
 
 MODEL_NAME = "gemini-3.5-flash-lite"
+GEMINI_RETRY_DELAYS = (1, 2, 3)
+GEMINI_MAX_ATTEMPTS = len(GEMINI_RETRY_DELAYS) + 1
 DEFAULT_SEARCH_RADIUS_METERS = 3500
-EXPANDED_SEARCH_RADII_METERS = (7000, 9000)
+DEFAULT_SEARCH_RADIUS_KM = DEFAULT_SEARCH_RADIUS_METERS / 1000
+EXPLICIT_DISTANCE_PATTERN = re.compile(
+    r"(?<![\w.])(\d+(?:\.\d+)?)\s*"
+    r"(km|kilometers?|kilometres?|mi|miles?|meters?|metres?|m)(?!\w)",
+    re.IGNORECASE,
+)
 RAIN_PRIORITY_THRESHOLD = 40.0
 RAIN_SURGE_PROBABILITY = 90.0
 RAIN_SURGE_DURATION_MINUTES = 15
@@ -98,6 +107,55 @@ class PromptErrand(BaseModel):
 class PromptInterpretation(BaseModel):
     origin_query: str = Field(min_length=1)
     errands: list[PromptErrand] = Field(min_length=1)
+    search_radius_km: float = Field(ge=0.5, allow_inf_nan=False)
+
+
+class GeminiTransientError(RuntimeError):
+    pass
+
+
+def _is_gemini_transient_error(error: Exception) -> bool:
+    code_values = [
+        str(value)
+        for value in (
+            getattr(error, "code", None),
+            getattr(error, "status_code", None),
+            getattr(error, "status", None),
+        )
+        if value is not None
+    ]
+    details = f"{error} {' '.join(code_values)}".upper()
+    return (
+        "UNAVAILABLE" in details
+        or "RESOURCE_EXHAUSTED" in details
+        or "NOT_FOUND" in details
+        or bool(re.search(r"\b(?:404|429|503)\b", details))
+    )
+
+
+async def _generate_content_with_resilience(
+    client: Any,
+    model: str,
+    **kwargs: Any,
+) -> Any:
+    for attempt in range(GEMINI_MAX_ATTEMPTS):
+        try:
+            return await client.aio.models.generate_content(
+                model=model,
+                **kwargs,
+            )
+        except Exception as exc:
+            if not _is_gemini_transient_error(exc):
+                raise
+            if attempt == GEMINI_MAX_ATTEMPTS - 1:
+                raise GeminiTransientError(
+                    "Gemini generation failed after transient service errors."
+                ) from exc
+            await asyncio.sleep(GEMINI_RETRY_DELAYS[attempt])
+    raise GeminiTransientError(
+        "Gemini generation failed for all configured models."
+    )
+
 
 SYSTEM_INSTRUCTIONS = """
 You are RouteGuard's itinerary planning and disruption recovery agent. Use the
@@ -105,16 +163,18 @@ declared tools to gather current place, weather, and travel data and verify ever
 itinerary with verify_and_solve_itinerary. Keep concise working-memory notes
 about candidate places, weather, closures, traffic, radius tried, solver
 failures, and dropped optional errands. Do not claim a route is feasible unless
-the solver verifies it. After an empty place search, expand the category radius
-to 7000m and then 9000m. If a stop would close before the visit can finish,
-search expanded-radius alternatives for that category. At precipitation
+the solver verifies it. After an empty place search, expand the inferred radius
+proportionally unless the user supplied an explicit radius. If a stop would
+close before the visit can finish, search expanded-radius alternatives for that
+category. At precipitation
 probability of 40% or greater, investigate covered places first. On constraint
 conflict, search closer corridor alternatives first; if still infeasible, drop
 the lowest-priority errand or any errand with no open candidate POI, then
 re-run the solver for the largest feasible subset. Fetch route GeoJSON with
-fetch_route_geometry before finalizing a feasible or degraded itinerary. Explain actions
-with concise rationale, not hidden
-reasoning. Batch independent function calls in one turn instead of making one
+fetch_route_geometry before finalizing a feasible or degraded itinerary, and
+include its traffic delay and available alternatives in the final response.
+Explain actions with concise rationale, not hidden reasoning. Batch independent
+function calls in one turn instead of making one
 tool call per iteration. For initial planning with an origin_query, Turn 1 must
 call only geocode_location. Turn 2 must call search_pois once for every unique
 errand category and get_weather_window in the same response, with all calls
@@ -133,7 +193,11 @@ Derive two or three standard OpenStreetMap key=value tag pairs and a concise
 search_query for every errand. Pass both as tag_pairs and search_query to
 search_pois. Use globally applicable OSM tags and dynamic query terms; do not
 use fixed category dictionaries or regional brand names. Do not repeat completed
-calls without changed inputs.
+calls without changed inputs. For each initial request, infer search_radius_km
+from the user's stated distance, requested area, and available time window.
+Honor an explicit distance exactly. Use a smaller neighborhood radius for a
+short local schedule and a wider radius for cross-town, corridor, or 90-minute-
+plus schedules. Pass the selected search_radius_km to every search_pois call.
 """.strip()
 
 
@@ -230,7 +294,7 @@ FUNCTION_DECLARATIONS = [
     ),
     _function_declaration(
         "search_pois",
-        "Find nearby OpenStreetMap places for one errand category.",
+        "Find nearby places for one errand category using the requested radius.",
         {
             "lat": {"type": "number"},
             "lon": {"type": "number"},
@@ -243,6 +307,7 @@ FUNCTION_DECLARATIONS = [
             },
             "search_query": {"type": "string"},
             "radius_meters": {"type": "integer"},
+            "search_radius_km": {"type": "number"},
             "closed_poi_ids": {"type": "array", "items": {"type": "string"}},
         },
         ["lat", "lon", "category", "tag_pairs", "search_query"],
@@ -306,7 +371,7 @@ FUNCTION_DECLARATIONS = [
     ),
     _function_declaration(
         "fetch_route_geometry",
-        "Fetch GeoJSON for the route identified by a feasible solver result.",
+        "Fetch a traffic-aware primary route and alternative route suggestions.",
         {
             "route_id": {"type": "string"},
             "ordered_coordinates": {
@@ -502,6 +567,14 @@ def _summary_data(state: SessionState) -> dict[str, Any]:
         "departure_iso": _dump(memory.get("departure_iso")),
         "deadline_iso": _dump(memory.get("deadline_iso")),
         "travel_mode": memory.get("travel_mode", "bike"),
+        "search_radius_km": memory.get(
+            "search_radius_km",
+            DEFAULT_SEARCH_RADIUS_KM,
+        ),
+        "search_radius_explicit": memory.get(
+            "search_radius_explicit",
+            False,
+        ),
         "candidate_counts": {
             category: len(candidates)
             for category, candidates in memory.get("candidate_pois", {}).items()
@@ -615,6 +688,16 @@ class ReActAgentRunner:
         arguments: dict[str, Any],
     ) -> dict[str, Any]:
         category = _category(str(arguments["category"]))
+        initial_radius = round(
+            float(
+                state.working_memory.get(
+                    "search_radius_km",
+                    DEFAULT_SEARCH_RADIUS_KM,
+                )
+            )
+            * 1000
+        )
+        expanded_radii = _expanded_search_radii(initial_radius)
         search_metadata = state.working_memory.get(
             "poi_search_metadata",
             {},
@@ -645,27 +728,68 @@ class ReActAgentRunner:
         next_search_radius_by_category = state.working_memory.setdefault(
             "next_search_radius_by_category", {}
         )
-        current_radius = int(
-            arguments.get(
-                "radius_meters",
-                next_search_radius_by_category.get(
+        current_radius = arguments.get("radius_meters")
+        if current_radius is None:
+            current_radius = next_search_radius_by_category.get(
+                category,
+                radius_by_category.get(
                     category,
-                    radius_by_category.get(category, DEFAULT_SEARCH_RADIUS_METERS),
+                    round(
+                        float(
+                            arguments.get(
+                                "search_radius_km",
+                                state.working_memory.get(
+                                    "search_radius_km",
+                                    DEFAULT_SEARCH_RADIUS_KM,
+                                ),
+                            )
+                        )
+                        * 1000
+                    ),
                 ),
             )
-        )
+        current_radius = int(current_radius)
+        if state.working_memory.get("search_radius_explicit"):
+            current_radius = round(
+                float(
+                    state.working_memory.get(
+                        "search_radius_km",
+                        DEFAULT_SEARCH_RADIUS_KM,
+                    )
+                )
+                * 1000
+            )
         pending_category = state.working_memory.get("expand_radius_category")
         if pending_category == category:
-            previous_radius = radius_by_category.get(category, DEFAULT_SEARCH_RADIUS_METERS)
-            current_radius = next(
-                (
-                    radius
-                    for radius in EXPANDED_SEARCH_RADII_METERS
-                    if radius > previous_radius
-                ),
-                previous_radius,
-            )
+            if state.working_memory.get("search_radius_explicit"):
+                current_radius = radius_by_category.get(
+                    category,
+                    round(
+                        float(
+                            state.working_memory.get(
+                                "search_radius_km",
+                                DEFAULT_SEARCH_RADIUS_KM,
+                            )
+                        )
+                        * 1000
+                    ),
+                )
+            else:
+                previous_radius = radius_by_category.get(
+                    category,
+                    initial_radius,
+                )
+                current_radius = next(
+                    (
+                        radius
+                        for radius in expanded_radii
+                        if radius > previous_radius
+                    ),
+                    previous_radius,
+                )
             state.working_memory.pop("expand_radius_category", None)
+        if state.working_memory.get("search_radius_explicit"):
+            next_search_radius_by_category.pop(category, None)
 
         radii = [current_radius]
         result: dict[str, Any] = {"candidates": []}
@@ -677,6 +801,7 @@ class ReActAgentRunner:
                 "lon": origin["lon"],
                 "category": category,
                 "radius_meters": radius,
+                "search_radius_km": radius / 1000,
                 "closed_poi_ids": sorted(
                     state.working_memory.get("closed_poi_ids", set())
                 ),
@@ -700,13 +825,17 @@ class ReActAgentRunner:
             if candidate.get("poi_id")
             not in state.working_memory.get("closed_poi_ids", set())
         ]
-        next_radius = next(
-            (
-                radius
-                for radius in EXPANDED_SEARCH_RADII_METERS
-                if radius > used_radius
-            ),
-            None,
+        next_radius = (
+            None
+            if state.working_memory.get("search_radius_explicit")
+            else next(
+                (
+                    radius
+                    for radius in expanded_radii
+                    if radius > used_radius
+                ),
+                None,
+            )
         )
         if candidates:
             next_search_radius_by_category.pop(category, None)
@@ -725,11 +854,11 @@ class ReActAgentRunner:
         state.working_memory["recovery_action"] = (
             f"searched {category} within {used_radius}m"
         )
-        if not candidates and used_radius >= EXPANDED_SEARCH_RADII_METERS[-1]:
+        if not candidates and next_radius is None:
             state.working_memory["recovery_action"] = (
                 f"no open {category} locations found within {used_radius}m"
             )
-        if candidates and used_radius > DEFAULT_SEARCH_RADIUS_METERS:
+        if candidates and used_radius > initial_radius:
             state.working_memory["healed"] = True
         compact_candidates = [
             {
@@ -1153,6 +1282,160 @@ class ReActAgentRunner:
             for coordinate in coordinates
         )
 
+    def _record_route_details(
+        self,
+        state: SessionState,
+        route_result: dict[str, Any],
+    ) -> dict[str, Any]:
+        geometry = route_result["route_geojson"]
+        if (
+            not isinstance(geometry, Mapping)
+            or geometry.get("type") != "LineString"
+            or not isinstance(geometry.get("coordinates"), list)
+        ):
+            raise RuntimeError("The route provider returned invalid GeoJSON.")
+        state.working_memory["route_geometry"] = dict(geometry)
+        traffic_delay_seconds = float(
+            route_result.get("traffic_delay_seconds", 0.0)
+        )
+        leg_times = route_result.get("leg_travel_times_seconds")
+        route_travel_time_seconds = route_result.get("travel_time_seconds")
+        if (
+            isinstance(leg_times, list)
+            and all(
+                isinstance(value, (int, float))
+                and math.isfinite(float(value))
+                and float(value) >= 0
+                for value in leg_times
+            )
+        ):
+            route_travel_time_seconds = sum(float(value) for value in leg_times)
+
+        route_options: list[dict[str, Any]] = []
+        distance_meters = route_result.get("distance_meters")
+        if (
+            route_travel_time_seconds is not None
+            and distance_meters is not None
+        ):
+            route_options.append(
+                {
+                    "route_id": "primary",
+                    "summary": "Fastest route",
+                    "duration_mins": float(route_travel_time_seconds) / 60,
+                    "traffic_delay_mins": traffic_delay_seconds / 60,
+                    "distance_km": float(distance_meters) / 1000,
+                    "polyline": dict(geometry),
+                }
+            )
+        route_options.extend(
+            route
+            for route in route_result.get("alternative_routes", [])
+            if route.get("route_id") != "primary"
+        )
+        state.working_memory["traffic_delay_seconds"] = traffic_delay_seconds
+        state.working_memory["alternative_routes"] = route_options
+        state.working_memory["route_travel_time_seconds"] = (
+            route_travel_time_seconds
+        )
+        self._synchronize_route_schedule(
+            state,
+            route_travel_time_seconds,
+            leg_times,
+        )
+        return dict(geometry)
+
+    def _synchronize_route_schedule(
+        self,
+        state: SessionState,
+        travel_time_seconds: Any,
+        leg_times: Any,
+    ) -> None:
+        memory = state.working_memory
+        result = memory.get("solver_result")
+        if not isinstance(result, dict):
+            return
+        stops = result.get("ordered_stops")
+        if not isinstance(stops, list):
+            return
+
+        parsed_legs: list[float] | None = None
+        if isinstance(leg_times, list):
+            try:
+                values = [float(value) for value in leg_times]
+            except (TypeError, ValueError):
+                values = []
+            if (
+                len(values) == len(stops) + 1
+                and all(math.isfinite(value) and value >= 0 for value in values)
+            ):
+                parsed_legs = values
+
+        try:
+            driving_seconds = (
+                sum(parsed_legs)
+                if parsed_legs is not None
+                else float(travel_time_seconds)
+            )
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(driving_seconds) or driving_seconds < 0:
+            return
+
+        total_dwell_minutes = 0.0
+        current_time = _parse_datetime(memory["departure_iso"])
+        if parsed_legs is not None:
+            for index, stop in enumerate(stops):
+                travel_seconds = parsed_legs[index]
+                arrival = current_time + timedelta(seconds=travel_seconds)
+                try:
+                    service_minutes = float(stop["service_minutes"])
+                except (KeyError, TypeError, ValueError):
+                    service_minutes = max(
+                        0.0,
+                        (
+                            _parse_datetime(stop["departure_iso"])
+                            - _parse_datetime(stop["arrival_iso"])
+                        ).total_seconds()
+                        / 60,
+                    )
+                departure = arrival + timedelta(minutes=service_minutes)
+                stop["travel_time_minutes"] = travel_seconds / 60
+                stop["arrival_iso"] = arrival.isoformat()
+                stop["departure_iso"] = departure.isoformat()
+                stop["service_minutes"] = service_minutes
+                total_dwell_minutes += service_minutes
+                current_time = departure
+            finish_time = current_time + timedelta(seconds=parsed_legs[-1])
+            result["return_leg_mins"] = parsed_legs[-1] / 60
+        else:
+            total_dwell_minutes = sum(
+                max(
+                    0.0,
+                    (
+                        _parse_datetime(stop["departure_iso"])
+                        - _parse_datetime(stop["arrival_iso"])
+                    ).total_seconds()
+                    / 60,
+                )
+                for stop in stops
+            )
+            finish_time = current_time + timedelta(
+                seconds=driving_seconds + total_dwell_minutes * 60
+            )
+
+        deadline = _parse_datetime(memory["deadline_iso"])
+        if deadline.tzinfo is None and finish_time.tzinfo is not None:
+            deadline = deadline.replace(tzinfo=finish_time.tzinfo)
+        elif deadline.tzinfo is not None and finish_time.tzinfo is None:
+            finish_time = finish_time.replace(tzinfo=deadline.tzinfo)
+        deadline_buffer_minutes = (
+            deadline - finish_time
+        ).total_seconds() / 60
+        result["total_mins"] = driving_seconds / 60 + total_dwell_minutes
+        result["deadline_margin_mins"] = deadline_buffer_minutes
+        result["deadline_buffer_mins"] = deadline_buffer_minutes
+        memory["deadline_buffer_minutes"] = deadline_buffer_minutes
+
     async def _ensure_geometry(
         self,
         state: SessionState,
@@ -1171,21 +1454,24 @@ class ReActAgentRunner:
                 "type": "LineString",
                 "coordinates": [],
             }
+            state.working_memory["traffic_delay_seconds"] = 0.0
+            state.working_memory["alternative_routes"] = []
             state.working_memory["route_geometry_coordinates"] = self._coordinate_key(
                 coordinates
             )
             return
-        geometry = await self._invoke(
+        route_result = await self._invoke(
             state,
             iteration,
             "fetch_route_geometry",
             {
                 "ordered_coordinates": coordinates,
                 "travel_mode": state.working_memory.get("travel_mode", "bike"),
+                "departure_iso": state.working_memory.get("departure_iso"),
             },
             fetch_route_geometry,
         )
-        state.working_memory["route_geometry"] = geometry
+        self._record_route_details(state, route_result)
         state.working_memory["route_geometry_coordinates"] = self._coordinate_key(
             coordinates
         )
@@ -1217,6 +1503,10 @@ class ReActAgentRunner:
             state.plan = ItineraryPlan(
                 status="INFEASIBLE",
                 total_duration_minutes=0,
+                deadline_buffer_minutes=result.get(
+                    "deadline_buffer_mins",
+                    result.get("deadline_margin_mins"),
+                ),
                 dropped_items=dropped,
                 advisory=result.get("infeasible_reason") or result.get("failure_reason"),
                 origin=memory.get("origin"),
@@ -1258,6 +1548,10 @@ class ReActAgentRunner:
             status=status,
             stops=stops,
             total_duration_minutes=float(result["total_mins"]),
+            deadline_buffer_minutes=result.get(
+                "deadline_buffer_mins",
+                result.get("deadline_margin_mins"),
+            ),
             route_geometry=memory.get("route_geometry"),
             dropped_items=dropped,
             advisory=advisory,
@@ -1376,6 +1670,8 @@ class ReActAgentRunner:
             if not solver_result.get("ordered_stops"):
                 geometry = {"type": "LineString", "coordinates": []}
                 state.working_memory["route_geometry"] = geometry
+                state.working_memory["traffic_delay_seconds"] = 0.0
+                state.working_memory["alternative_routes"] = []
                 state.working_memory["route_geometry_coordinates"] = (
                     self._coordinate_key([])
                 )
@@ -1387,11 +1683,14 @@ class ReActAgentRunner:
                     "ordered_poi_ids": [],
                     "geometry_type": "LineString",
                     "coordinate_count": 0,
+                    "traffic_delay_mins": 0.0,
+                    "alternative_route_count": 0,
                 }
             coordinates = self._route_coordinates(state)
             geometry_arguments = {
                 "ordered_coordinates": coordinates,
                 "travel_mode": state.working_memory.get("travel_mode", "bike"),
+                "departure_iso": state.working_memory.get("departure_iso"),
             }
             geometry = state.working_memory.get("route_geometry")
             if (
@@ -1430,14 +1729,14 @@ class ReActAgentRunner:
                     ],
                     "geometry": "cached",
                 }
-            result = await self._invoke(
+            route_result = await self._invoke(
                 state,
                 iteration,
                 name,
                 geometry_arguments,
                 fetch_route_geometry,
             )
-            state.working_memory["route_geometry"] = result
+            geometry = self._record_route_details(state, route_result)
             state.working_memory["route_geometry_coordinates"] = (
                 self._coordinate_key(coordinates)
             )
@@ -1450,8 +1749,14 @@ class ReActAgentRunner:
                     stop["poi"]["poi_id"]
                     for stop in solver_result.get("ordered_stops", [])
                 ],
-                "geometry_type": result.get("type"),
-                "coordinate_count": len(result.get("coordinates", [])),
+                "geometry_type": geometry.get("type"),
+                "coordinate_count": len(geometry.get("coordinates", [])),
+                "traffic_delay_mins": (
+                    float(route_result.get("traffic_delay_seconds", 0.0)) / 60
+                ),
+                "alternative_route_count": len(
+                    route_result.get("alternative_routes", [])
+                ),
             }
         raise ValueError(f"Unknown tool requested by model: {name}")
 
@@ -1472,7 +1777,15 @@ class ReActAgentRunner:
                         category,
                         memory.get("radius_by_category", {}).get(
                             category,
-                            DEFAULT_SEARCH_RADIUS_METERS,
+                            round(
+                                float(
+                                    memory.get(
+                                        "search_radius_km",
+                                        DEFAULT_SEARCH_RADIUS_KM,
+                                    )
+                                )
+                                * 1000
+                            ),
                         ),
                     ),
                 ),
@@ -1622,13 +1935,19 @@ class ReActAgentRunner:
             "travel_mode": memory.get("travel_mode", "bike"),
         }
 
-    async def _fallback_finalize(self, state: SessionState) -> SessionState:
+    async def _fallback_finalize(
+        self,
+        state: SessionState,
+        reason: str = (
+            "Agent iteration limit reached; running deterministic route finalization."
+        ),
+    ) -> SessionState:
         iteration = max(self.max_iterations, state.iteration) + 1
         self._append_trace(
             state,
             iteration,
             "THINK",
-            "Agent iteration limit reached; running deterministic route finalization.",
+            reason,
             0.0,
         )
         memory = state.working_memory
@@ -1653,6 +1972,41 @@ class ReActAgentRunner:
                     state,
                     "The origin is unavailable, so travel times cannot be calculated.",
                     "Geocode the starting location before solving the itinerary.",
+                )
+
+        if state.plan is None and memory.get("origin") is not None:
+            errands_by_category: dict[str, list[dict[str, Any]]] = {}
+            for errand in memory.get("errands", []):
+                category = _category(str(errand.get("category", "")))
+                if category:
+                    errands_by_category.setdefault(category, []).append(errand)
+            for category, category_errands in errands_by_category.items():
+                if memory.get("candidate_pois", {}).get(category):
+                    continue
+                metadata = memory.get("poi_search_metadata", {}).get(category, {})
+                tag_value = re.sub(
+                    r"[^a-z0-9]+",
+                    "_",
+                    category.casefold(),
+                ).strip("_")
+                tag_pairs = metadata.get("tag_pairs") or [
+                    f"amenity={tag_value}",
+                    f"shop={tag_value}",
+                    f"office={tag_value}",
+                ]
+                search_query = metadata.get("search_query") or " ".join(
+                    str(errand.get("name", "")).strip()
+                    for errand in category_errands
+                    if str(errand.get("name", "")).strip()
+                )
+                await self._search(
+                    state,
+                    iteration,
+                    {
+                        "category": category,
+                        "tag_pairs": tag_pairs,
+                        "search_query": search_query,
+                    },
                 )
 
         candidates = _candidate_list(state)
@@ -1824,14 +2178,22 @@ class ReActAgentRunner:
                     )
                 )
             started = time.perf_counter()
-            response = await self.client.aio.models.generate_content(
-                model=self.model_name,
-                contents=state.contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_INSTRUCTIONS,
-                    tools=GENAI_TOOLS,
-                ),
-            )
+            try:
+                response = await _generate_content_with_resilience(
+                    self.client,
+                    self.model_name,
+                    contents=state.contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_INSTRUCTIONS,
+                        tools=GENAI_TOOLS,
+                    ),
+                )
+            except GeminiTransientError:
+                return await self._fallback_finalize(
+                    state,
+                    "Gemini generation failed after retries; "
+                    "running deterministic route finalization.",
+                )
             model_latency = (time.perf_counter() - started) * 1000
             self._append_trace(
                 state,
@@ -1978,6 +2340,7 @@ def _new_state(
     departure_iso: Any,
     deadline_iso: Any,
     travel_mode: str,
+    search_radius_km: float = DEFAULT_SEARCH_RADIUS_KM,
 ) -> SessionState:
     state = SessionState()
     state.working_memory.update(
@@ -1988,6 +2351,7 @@ def _new_state(
             "departure_iso": _parse_datetime(departure_iso),
             "deadline_iso": _parse_datetime(deadline_iso),
             "travel_mode": travel_mode,
+            "search_radius_km": search_radius_km,
             "candidate_pois": {},
             "closed_poi_ids": set(),
             "dropped_errands": [],
@@ -2035,31 +2399,239 @@ def _parse_prompt_interpretation(text: str) -> PromptInterpretation:
     return PromptInterpretation.model_validate(value)
 
 
+def _fallback_parse_prompt(
+    prompt: str,
+    time_budget_minutes: float,
+) -> PromptInterpretation:
+    action_pattern = (
+        r"(?:pick\s+up|purchase|buy|drop(?:\s+off)?|deliver|send|post|"
+        r"visit|go\s+to|stop\s+by|collect|grab|get|take)\b"
+    )
+    origin_pattern = (
+        rf"\b(?:start(?:ing)?|begin(?:ning)?|depart(?:ing)?|leave|leaving)"
+        rf"\s+(?:at|from|in)\s+(.+?)"
+        rf"(?=\s*(?:[.!?;:]|,?\s+(?:(?:and|then)\s+)?"
+        rf"{action_pattern}|$))"
+    )
+    origin_match = re.search(origin_pattern, prompt, re.IGNORECASE)
+    if origin_match is None:
+        origin_match = re.match(
+            rf"\s*from\s+(.+?)"
+            rf"(?=\s*(?:[.!?;:]|,?\s+(?:(?:and|then)\s+)?"
+            rf"{action_pattern}|$))",
+            prompt,
+            re.IGNORECASE,
+        )
+    if origin_match is None:
+        raise ValueError(
+            "The route request needs a starting location, such as 'Start at ...'."
+        )
+
+    origin_query = origin_match.group(1).strip(" \t,.;:!?")
+    task_text = prompt[origin_match.end():].strip(" \t,.;:!?")
+    if not task_text:
+        task_text = prompt[:origin_match.start()].strip(" \t,.;:!?")
+    task_text = re.sub(
+        r"\b(?:before|by)\s+(?:returning|getting back|you return|the deadline)\b.*$",
+        "",
+        task_text,
+        flags=re.IGNORECASE,
+    )
+    task_text = re.sub(
+        r"\b(?:return(?:ing)?|head(?:ing)? back)\s+(?:to\s+)?"
+        r"(?:home|the start(?:ing point)?|the origin)\b.*$",
+        "",
+        task_text,
+        flags=re.IGNORECASE,
+    )
+    task_text = EXPLICIT_DISTANCE_PATTERN.sub("", task_text)
+    task_text = task_text.strip(" \t,.;:!?")
+    task_text = re.sub(
+        r"\bwithin\s*$",
+        "",
+        task_text,
+        flags=re.IGNORECASE,
+    ).strip(" \t,.;:!?")
+    if ":" in task_text:
+        task_text = task_text.rsplit(":", 1)[-1]
+
+    errand_segments = [
+        segment.strip(" \t,.;:!?")
+        for segment in re.split(
+            r"[,;]|\b(?:and then|then|and|also)\b",
+            task_text,
+            flags=re.IGNORECASE,
+        )
+    ]
+    parsed_errands: list[dict[str, Any]] = []
+    for segment in errand_segments:
+        cleaned = re.sub(
+            r"^(?:(?:please|also|then|and)\s+)*"
+            r"(?:i\s+(?:need|want)\s+to\s+)?",
+            "",
+            segment,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(
+            rf"^{action_pattern}\s+",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r"^(?:a|an|the)\s+", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(
+            r"\b(?:optional|if\s+time|if\s+possible)\b",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        if not cleaned or cleaned.casefold() in {"errands", "some errands"}:
+            continue
+        place_match = re.search(
+            r"\b(?:at|to|from)\s+(?:(?:a|an|the)\s+)?(.+)$",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        target = (
+            place_match.group(1).strip(" \t,.;:!?")
+            if place_match is not None
+            else cleaned
+        )
+        target = re.sub(r"\s+", " ", target).strip()
+        tag_value = re.sub(r"[^a-z0-9]+", "_", target.casefold()).strip("_")[:80]
+        if not tag_value:
+            continue
+        parsed_errands.append(
+            {
+                "name": cleaned,
+                "category": target.casefold(),
+                "tag_pairs": [
+                    f"amenity={tag_value}",
+                    f"shop={tag_value}",
+                    f"office={tag_value}",
+                ],
+                "search_query": target,
+                "optional": bool(
+                    re.search(
+                        r"\b(?:optional|if\s+time|if\s+possible)\b",
+                        segment,
+                        flags=re.IGNORECASE,
+                    )
+                ),
+            }
+        )
+
+    if not parsed_errands:
+        raise ValueError("The route request does not contain any identifiable errands.")
+
+    for index, errand in enumerate(parsed_errands):
+        errand["priority"] = (
+            0 if errand["optional"] else len(parsed_errands) - index
+        )
+
+    radius = _explicit_search_radius_km(prompt)
+    if radius is None:
+        radius = _default_search_radius_km(time_budget_minutes)
+    return PromptInterpretation(
+        origin_query=origin_query,
+        errands=parsed_errands,
+        search_radius_km=max(radius, 0.5),
+    )
+
+
+def _time_budget_minutes(start_time: Any, end_time: Any) -> float:
+    return max(
+        0.0,
+        (_parse_datetime(end_time) - _parse_datetime(start_time)).total_seconds()
+        / 60,
+    )
+
+
+def _default_search_radius_km(time_budget_minutes: float) -> float:
+    return 5.0 if time_budget_minutes >= 90 else DEFAULT_SEARCH_RADIUS_KM
+
+
+def _expanded_search_radii(initial_radius_meters: int) -> tuple[int, int]:
+    return (
+        round(initial_radius_meters * 2),
+        round(initial_radius_meters * 2.6),
+    )
+
+
+def _explicit_search_radius_km(prompt: str) -> float | None:
+    match = EXPLICIT_DISTANCE_PATTERN.search(prompt)
+    if match is None:
+        return None
+    distance = float(match.group(1))
+    unit = match.group(2).casefold()
+    if unit.startswith("mi"):
+        return distance * 1.609344
+    if unit.startswith("m"):
+        return distance / 1000
+    return distance
+
+
+def _google_maps_url(plan: ItineraryPlan) -> str | None:
+    if plan.origin is None:
+        return None
+    origin = f"{plan.origin.lat},{plan.origin.lon}"
+    waypoints = "|".join(
+        f"{stop.poi.lat},{stop.poi.lon}" for stop in plan.stops
+    )
+    mode = plan.travel_mode.strip().lower().replace("-", "_").replace(" ", "_")
+    travel_mode = (
+        "two-wheeler"
+        if mode in {"bike", "two_wheeler", "motorcycle"}
+        else "driving"
+    )
+    return (
+        "https://www.google.com/maps/dir/?api=1"
+        f"&origin={origin}&destination={origin}"
+        f"&waypoints={waypoints}&travelmode={travel_mode}"
+    )
+
+
 async def _interpret_plan_prompt(
     prompt: str,
     client: Any,
+    time_budget_minutes: float,
 ) -> tuple[PromptInterpretation, float]:
     started = time.perf_counter()
-    response = await client.aio.models.generate_content(
-        model=MODEL_NAME,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=(
-                "Convert the user's route request into its starting location and "
-                "ordered errands. Do not invent errands or locations. For every "
-                "errand, provide a concise category, two or three standard global "
-                "OpenStreetMap key=value tag_pairs, and a concise search_query "
-                "made from relevant terms. Infer tags from the requested task; "
-                "do not use fixed category dictionaries or regional brand names. "
-                "Preserve task names. "
-                "Mark an errand optional only when the user explicitly makes it "
-                "optional. Set higher priority numbers for more urgent errands."
+    try:
+        response = await _generate_content_with_resilience(
+            client,
+            MODEL_NAME,
+            contents=(
+                f"User request:\n{prompt}\n\n"
+                f"Available time budget: {time_budget_minutes:.1f} minutes."
             ),
-            response_mime_type="application/json",
-            response_schema=PromptInterpretation,
-            temperature=0,
-        ),
-    )
+            config=types.GenerateContentConfig(
+                system_instruction=(
+                    "Convert the user's route request into its starting location and "
+                    "ordered errands. Do not invent errands or locations. For every "
+                    "errand, provide a concise category, two or three standard global "
+                    "OpenStreetMap key=value tag_pairs, and a concise search_query "
+                    "made from relevant terms. Infer tags from the requested task; "
+                    "do not use fixed category dictionaries or regional brand names. "
+                    "Also return search_radius_km. Use an explicit distance in the "
+                    "request as the radius when present. Otherwise infer the radius "
+                    "from the requested area and the supplied time budget: nearby "
+                    "errands usually need 2.0 to 3.5 km, while cross-town or corridor "
+                    "requests and budgets of at least 90 minutes usually need 5.0 to "
+                    "10.0 km. "
+                    "Preserve task names. "
+                    "Mark an errand optional only when the user explicitly makes it "
+                    "optional. Set higher priority numbers for more urgent errands."
+                ),
+                response_mime_type="application/json",
+                response_schema=PromptInterpretation,
+                temperature=0,
+            ),
+        )
+    except GeminiTransientError:
+        interpretation = _fallback_parse_prompt(prompt, time_budget_minutes)
+        return interpretation, (time.perf_counter() - started) * 1000
+
     latency_ms = (time.perf_counter() - started) * 1000
     if isinstance(response.parsed, PromptInterpretation):
         return response.parsed, latency_ms
@@ -2075,10 +2647,27 @@ async def run_initial_plan(req: PlanRequest) -> PlanResponse:
     origin_query: str | None = None
     interpretation_latency: float | None = None
     poi_search_metadata: dict[str, dict[str, Any]] = {}
+    time_budget_minutes = _time_budget_minutes(req.start_time, req.end_time)
+    search_radius_km = req.search_radius_km
+    explicit_search_radius_km = (
+        _explicit_search_radius_km(req.prompt)
+        if req.prompt is not None
+        else None
+    )
+    search_radius_explicit = (
+        req.search_radius_km is not None
+        or explicit_search_radius_km is not None
+    )
     if req.prompt is not None:
         interpretation, interpretation_latency = await _interpret_plan_prompt(
             req.prompt.strip(),
             runner.client,
+            time_budget_minutes,
+        )
+        search_radius_km = (
+            req.search_radius_km
+            or explicit_search_radius_km
+            or interpretation.search_radius_km
         )
         origin_query = interpretation.origin_query.strip()
         if not origin_query:
@@ -2106,6 +2695,8 @@ async def run_initial_plan(req: PlanRequest) -> PlanResponse:
         for metadata in poi_search_metadata.values():
             metadata["tag_pairs"] = metadata["tag_pairs"][:12]
             metadata["search_query"] = " ".join(metadata.pop("search_queries"))
+    if search_radius_km is None:
+        search_radius_km = _default_search_radius_km(time_budget_minutes)
     if (origin is None and origin_query is None) or errands is None:
         raise ValueError("A starting location and errands are required.")
     state = _new_state(
@@ -2115,7 +2706,9 @@ async def run_initial_plan(req: PlanRequest) -> PlanResponse:
         req.start_time,
         req.end_time,
         req.travel_mode,
+        search_radius_km,
     )
+    state.working_memory["search_radius_explicit"] = search_radius_explicit
     if poi_search_metadata:
         state.working_memory["poi_search_metadata"] = poi_search_metadata
     if origin_query is not None:
@@ -2147,6 +2740,16 @@ async def run_initial_plan(req: PlanRequest) -> PlanResponse:
         trace=state.trace,
         session_id=state.session_id,
         agent_rationale=rationale,
+        search_radius_km=float(state.working_memory["search_radius_km"]),
+        traffic_delay_mins=float(
+            state.working_memory.get("traffic_delay_seconds", 0.0)
+        )
+        / 60,
+        alternative_routes=[
+            AlternativeRoute.model_validate(route)
+            for route in state.working_memory.get("alternative_routes", [])
+        ],
+        google_maps_url=_google_maps_url(state.plan),
     )
 
 
@@ -2272,6 +2875,9 @@ async def run_disruption_recovery(req: DisruptRequest) -> DisruptResponse:
         departure,
         deadline,
         travel_mode,
+        _default_search_radius_km(
+            _time_budget_minutes(departure, deadline)
+        ),
     )
     if req.session_id and req.session_id in SESSIONS:
         SESSIONS.pop(state.session_id, None)
