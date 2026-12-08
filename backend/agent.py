@@ -109,7 +109,18 @@ conflict, search closer corridor alternatives first; if still infeasible, drop
 the lowest-priority optional errand and re-run the solver. Never drop a required
 errand. Fetch route GeoJSON with fetch_route_geometry before finalizing a
 feasible itinerary. Explain actions with concise rationale, not hidden
-reasoning.
+reasoning. Batch independent function calls in one turn instead of making one
+tool call per iteration. If the origin is not geocoded, call geocode_location
+first. After its result, call search_pois for every errand category and
+get_weather_window together in the same turn. When those results are available, call get_travel_matrix with candidate_ids,
+then verify_and_solve_itinerary with its matrix_id. Candidate, weather, and
+matrix data are retained in backend working memory. If the solver reports
+FEASIBLE, call fetch_route_geometry next and finalize immediately after it
+succeeds. Use tool result statuses and IDs as authoritative. Pass matrix_id
+from get_travel_matrix to the solver; do not resend candidate lists, weather
+windows, or matrix values. Pass route_id from the
+solver result to fetch_route_geometry; the backend uses its verified stop order.
+Do not repeat completed calls without changed inputs.
 """.strip()
 
 
@@ -230,8 +241,12 @@ FUNCTION_DECLARATIONS = [
     ),
     _function_declaration(
         "get_travel_matrix",
-        "Get the OSRM travel-time matrix in minutes for ordered coordinates.",
+        "Get OSRM durations for the candidate POI IDs in working memory.",
         {
+            "candidate_ids": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
             "coordinates": {
                 "type": "array",
                 "items": _coordinate_schema,
@@ -247,16 +262,17 @@ FUNCTION_DECLARATIONS = [
                 },
             },
         },
-        ["coordinates"],
+        ["candidate_ids"],
     ),
     _function_declaration(
         "verify_and_solve_itinerary",
-        "Evaluate candidate stop orders against closing times, travel, weather, and the deadline.",
+        "Verify the saved candidate, weather, and matrix data against the schedule.",
         {
             "origin": _coordinate_schema,
             "errands": {"type": "array", "items": _errand_schema},
             "candidate_pois": {"type": "array", "items": _poi_schema},
             "travel_matrix": _matrix_schema,
+            "matrix_id": {"type": "string"},
             "weather_windows": {
                 "type": "array",
                 "items": _weather_window_schema,
@@ -265,26 +281,19 @@ FUNCTION_DECLARATIONS = [
             "deadline_iso": {"type": "string"},
             "travel_mode": {"type": "string"},
         },
-        [
-            "origin",
-            "errands",
-            "candidate_pois",
-            "travel_matrix",
-            "weather_windows",
-            "departure_iso",
-            "deadline_iso",
-        ],
+        ["matrix_id"],
     ),
     _function_declaration(
         "fetch_route_geometry",
-        "Fetch a full GeoJSON route geometry for ordered coordinates.",
+        "Fetch GeoJSON for the route identified by a feasible solver result.",
         {
+            "route_id": {"type": "string"},
             "ordered_coordinates": {
                 "type": "array",
                 "items": _coordinate_schema,
             }
         },
-        ["ordered_coordinates"],
+        ["route_id"],
     ),
 ]
 
@@ -364,18 +373,73 @@ def _record(
 def _summary(result: Any) -> str:
     if isinstance(result, Mapping):
         if "candidates" in result:
-            return f"{len(result['candidates'])} candidates"
-        if result.get("status"):
-            return f"status={result['status']}"
-        if "windows" in result:
+            candidates = result["candidates"]
+            candidate_ids = [
+                candidate.get("poi_id")
+                for candidate in candidates
+                if isinstance(candidate, Mapping) and candidate.get("poi_id")
+            ]
+            status = "ok" if candidate_ids else "empty"
             return (
-                f"{len(result['windows'])} weather windows; "
-                f"maximum precipitation probability "
+                f"status={status}; candidate_count={len(candidate_ids)}; "
+                f"candidate_ids={candidate_ids}"
+            )
+        if "error" in result:
+            return (
+                f"status=error; error={str(result.get('error'))[:120]}; "
+                f"hint={str(result.get('hint', ''))[:120]}"
+            )
+        if "windows" in result:
+            window_ids = []
+            for window in result["windows"]:
+                window_data = _mapping(window)
+                if window_data.get("start_iso"):
+                    window_ids.append(str(_dump(window_data["start_iso"])))
+            return (
+                f"status=ok; weather_window_count={len(window_ids)}; "
+                f"window_ids={window_ids[:6]}; "
+                f"max_precipitation_probability="
                 f"{result.get('max_precipitation_probability', 0)}%"
             )
         if "routes" in result:
-            return "route geometry received"
+            return "status=ok; route_id=active_route; route geometry received"
+        if result.get("type") == "LineString" and "coordinates" in result:
+            return (
+                "status=ok; route_id=active_route; "
+                f"coordinate_count={len(result['coordinates'])}"
+            )
+        if result.get("status"):
+            ordered_poi_ids = [
+                stop["poi"]["poi_id"]
+                for stop in result.get("ordered_stops", [])
+                if stop.get("poi", {}).get("poi_id")
+            ]
+            result_ids = (
+                result.get("candidate_ids")
+                or result.get("ordered_poi_ids")
+                or ordered_poi_ids
+                or [
+                    result[key]
+                    for key in ("origin_id", "weather_id", "matrix_id", "route_id")
+                    if result.get(key)
+                ]
+            )
+            return (
+                f"status={result['status']}; "
+                f"ids={result_ids}"
+            )
+        if "lat" in result and "lon" in result:
+            return (
+                "status=ok; origin_id=origin; "
+                f"coordinates={result['lat']},{result['lon']}"
+            )
+        return "status=ok; result_received"
     if isinstance(result, Sequence) and not isinstance(result, (str, bytes)):
+        if result and isinstance(result[0], Sequence):
+            return (
+                f"status=ok; matrix_id=travel_matrix; rows={len(result)}; "
+                f"columns={len(result[0])}"
+            )
         return f"{len(result)} entries"
     return str(result)[:240]
 
@@ -420,7 +484,7 @@ def _summary_data(state: SessionState) -> dict[str, Any]:
 
 
 class ReActAgentRunner:
-    max_iterations = 8
+    max_iterations = 14
     model_name = MODEL_NAME
 
     def __init__(self, client: Any | None = None) -> None:
@@ -492,7 +556,7 @@ class ReActAgentRunner:
             f"Observed the result of {tool_name}.",
             0.0,
             tool_name,
-            tool_result_summary=_summary(result),
+            tool_result_summary=f"tool_id={tool_name}; {_summary(result)}",
         )
         return result
 
@@ -583,7 +647,14 @@ class ReActAgentRunner:
         if candidates and used_radius > DEFAULT_SEARCH_RADIUS_METERS:
             state.working_memory["healed"] = True
         return {
+            "tool_id": "search_pois",
+            "status": "ok" if candidates else "empty",
+            "category": category,
             "candidates": candidates,
+            "candidate_ids": [
+                candidate["poi_id"]
+                for candidate in candidates
+            ],
             "radius_meters": used_radius,
             "hint": result.get("hint"),
         }
@@ -710,9 +781,13 @@ class ReActAgentRunner:
                     ),
                 )
         return {
-            **result,
-            "windows": windows,
+            "tool_id": "get_weather_window",
+            "status": "ok" if windows else "empty",
+            "weather_id": f"weather:{state.session_id[:8]}",
+            "window_count": len(windows),
             "max_precipitation_probability": max_probability,
+            "rain_alert": result.get("rain_alert", False),
+            "advisory": result.get("advisory"),
             "covered_poi_priority": state.working_memory["prioritize_covered"],
         }
 
@@ -811,21 +886,33 @@ class ReActAgentRunner:
         arguments: dict[str, Any],
     ) -> dict[str, Any]:
         memory = state.working_memory
+        origin = memory.get("origin")
+        if origin is None:
+            origin = arguments.get("origin")
+        errands = memory.get("errands")
+        if errands is None:
+            errands = arguments.get("errands", [])
+        travel_matrix = memory.get("travel_matrix")
+        if travel_matrix is None:
+            travel_matrix = arguments.get("travel_matrix", [])
+        weather_windows = _weather_windows(state)
+        if not weather_windows:
+            weather_windows = arguments.get("weather_windows", [])
+        departure_iso = memory.get("departure_iso")
+        if departure_iso is None:
+            departure_iso = arguments.get("departure_iso")
+        deadline_iso = memory.get("deadline_iso")
+        if deadline_iso is None:
+            deadline_iso = arguments.get("deadline_iso")
         return {
-            "origin": _dump(memory.get("origin", arguments["origin"])),
-            "errands": _dump(memory.get("errands", arguments["errands"])),
+            "origin": _dump(origin),
+            "errands": _dump(errands),
             "candidate_pois": _candidate_list(state)
             or arguments.get("candidate_pois", []),
-            "travel_matrix": memory.get("travel_matrix")
-            or arguments["travel_matrix"],
-            "weather_windows": _weather_windows(state)
-            or arguments.get("weather_windows", []),
-            "departure_iso": _dump(
-                memory.get("departure_iso", arguments["departure_iso"])
-            ),
-            "deadline_iso": _dump(
-                memory.get("deadline_iso", arguments["deadline_iso"])
-            ),
+            "travel_matrix": travel_matrix,
+            "weather_windows": weather_windows,
+            "departure_iso": _dump(departure_iso),
+            "deadline_iso": _dump(deadline_iso),
             "travel_mode": memory.get(
                 "travel_mode",
                 arguments.get("travel_mode", "bike"),
@@ -945,9 +1032,6 @@ class ReActAgentRunner:
             "total_mins": result.get("total_mins"),
         }
         state.working_memory["solver_result"] = result
-        if result.get("status") == "FEASIBLE":
-            await self._ensure_geometry(state, iteration, result)
-            self._build_plan(state)
         return result
 
     def _route_coordinates(self, state: SessionState) -> list[dict[str, float]]:
@@ -1080,22 +1164,92 @@ class ReActAgentRunner:
                 state, iteration, name, arguments, geocode_location
             )
             if "lat" in result and "lon" in result:
-                state.working_memory["origin"] = {
+                origin = {
                     "lat": result["lat"],
                     "lon": result["lon"],
                 }
-            return result
+                state.working_memory["origin"] = origin
+                return {
+                    "tool_id": name,
+                    "status": "ok",
+                    "origin_id": "origin",
+                    **origin,
+                    "display_name": result.get("display_name"),
+                }
+            return {
+                "tool_id": name,
+                "status": "error",
+                "origin_id": "origin",
+                "error": result.get("error", "Location could not be geocoded."),
+                "hint": result.get("hint"),
+            }
         if name == "search_pois":
             return await self._search(state, iteration, arguments)
         if name == "get_weather_window":
             return await self._get_weather(state, iteration, arguments)
         if name == "get_travel_matrix":
-            return await self._get_matrix(state, iteration, arguments)
+            matrix = await self._get_matrix(state, iteration, arguments)
+            candidate_ids = [
+                candidate["poi_id"] for candidate in _candidate_list(state)
+            ]
+            return {
+                "tool_id": name,
+                "status": "ok",
+                "matrix_id": f"matrix:{state.session_id[:8]}",
+                "candidate_ids": candidate_ids,
+                "shape": [
+                    len(matrix),
+                    len(matrix[0]) if matrix else 0,
+                ],
+            }
         if name == "verify_and_solve_itinerary":
+            expected_matrix_id = f"matrix:{state.session_id[:8]}"
+            if arguments.get("matrix_id") != expected_matrix_id:
+                state.working_memory["travel_matrix"] = None
             solver_arguments = self._solver_arguments(state, arguments)
-            return await self._call_solver(state, iteration, solver_arguments)
+            result = await self._call_solver(
+                state,
+                iteration,
+                solver_arguments,
+            )
+            ordered_poi_ids = [
+                stop["poi"]["poi_id"]
+                for stop in result.get("ordered_stops", [])
+            ]
+            return {
+                "tool_id": name,
+                "solver_id": f"solver:{state.session_id[:8]}",
+                "status": result.get("status", "INFEASIBLE"),
+                "route_id": (
+                    f"route:{state.session_id[:8]}"
+                    if result.get("status") == "FEASIBLE"
+                    else None
+                ),
+                "candidate_ids": [
+                    candidate["poi_id"] for candidate in _candidate_list(state)
+                ],
+                "ordered_poi_ids": ordered_poi_ids,
+                "total_mins": result.get("total_mins"),
+                "return_leg_mins": result.get("return_leg_mins"),
+                "deadline_margin_mins": result.get("deadline_margin_mins"),
+                "rain_exposure_score": result.get("rain_exposure_score"),
+                "max_rain_prob": result.get("max_rain_prob"),
+                "failure_reason": result.get("failure_reason"),
+                "bottleneck_stop": result.get("bottleneck_stop"),
+                "suggested_action": result.get("suggested_action"),
+            }
         if name == "fetch_route_geometry":
-            coordinates = arguments["ordered_coordinates"]
+            solver_result = state.working_memory.get("solver_result", {})
+            route_id = f"route:{state.session_id[:8]}"
+            if solver_result.get("status") != "FEASIBLE":
+                return {
+                    "tool_id": name,
+                    "status": "blocked",
+                    "route_id": route_id,
+                    "reason": "A feasible solver result is required before routing.",
+                }
+            coordinates = self._route_coordinates(state)
+            geometry_arguments = {"ordered_coordinates": coordinates}
             geometry = state.working_memory.get("route_geometry")
             if (
                 geometry is not None
@@ -1109,7 +1263,7 @@ class ReActAgentRunner:
                     "Reused route geometry already fetched for these coordinates.",
                     0.0,
                     name,
-                    arguments,
+                    geometry_arguments,
                 )
                 self._append_trace(
                     state,
@@ -1118,20 +1272,269 @@ class ReActAgentRunner:
                     "Observed the cached GeoJSON route geometry.",
                     0.0,
                     name,
-                    tool_result_summary="route geometry received from session memory",
+                    tool_result_summary=(
+                        f"tool_id={name}; status=ok; route_id={route_id}; "
+                        "geometry=cache"
+                    ),
                 )
-                return geometry
+                return {
+                    "tool_id": name,
+                    "status": "ok",
+                    "route_id": route_id,
+                    "ordered_poi_ids": [
+                        stop["poi"]["poi_id"]
+                        for stop in solver_result.get("ordered_stops", [])
+                    ],
+                    "geometry": "cached",
+                }
             result = await self._invoke(
-                state, iteration, name, arguments, fetch_route_geometry
+                state,
+                iteration,
+                name,
+                geometry_arguments,
+                fetch_route_geometry,
             )
             state.working_memory["route_geometry"] = result
             state.working_memory["route_geometry_coordinates"] = (
                 self._coordinate_key(coordinates)
             )
-            if state.working_memory.get("solver_result", {}).get("status") == "FEASIBLE":
-                self._build_plan(state)
-            return result
+            self._build_plan(state)
+            return {
+                "tool_id": name,
+                "status": "ok",
+                "route_id": route_id,
+                "ordered_poi_ids": [
+                    stop["poi"]["poi_id"]
+                    for stop in solver_result.get("ordered_stops", [])
+                ],
+                "geometry_type": result.get("type"),
+                "coordinate_count": len(result.get("coordinates", [])),
+            }
         raise ValueError(f"Unknown tool requested by model: {name}")
+
+    def _set_fallback_infeasible(
+        self,
+        state: SessionState,
+        reason: str,
+        suggested_action: str,
+    ) -> None:
+        memory = state.working_memory
+        errand = next(iter(memory.get("errands", [])), {})
+        result = {
+            "status": "INFEASIBLE",
+            "bottleneck_stop": {
+                "item_id": errand.get("item_id"),
+                "name": errand.get("name"),
+                "category": errand.get("category"),
+            },
+            "failure_reason": reason,
+            "suggested_action": suggested_action,
+            "ordered_stops": [],
+            "return_leg_mins": 0.0,
+            "total_mins": 0.0,
+            "deadline_margin_mins": 0.0,
+            "rain_exposure_score": 0.0,
+            "max_rain_prob": float(memory.get("max_rain_probability", 0.0)),
+        }
+        memory["solver_result"] = result
+        memory["last_solver_result"] = {
+            "status": result["status"],
+            "failure_reason": reason,
+            "bottleneck_stop": result["bottleneck_stop"],
+            "total_mins": 0.0,
+        }
+        self._build_plan(state)
+
+    def _fallback_solver_arguments(
+        self,
+        state: SessionState,
+        travel_matrix: Sequence[Sequence[Any]],
+    ) -> dict[str, Any]:
+        memory = state.working_memory
+        return {
+            "origin": _dump(memory["origin"]),
+            "errands": _dump(memory.get("errands", [])),
+            "candidate_pois": _candidate_list(state),
+            "travel_matrix": travel_matrix,
+            "weather_windows": _dump(_weather_windows(state)),
+            "departure_iso": _dump(memory["departure_iso"]),
+            "deadline_iso": _dump(memory["deadline_iso"]),
+            "travel_mode": memory.get("travel_mode", "bike"),
+        }
+
+    async def _fallback_finalize(self, state: SessionState) -> SessionState:
+        iteration = max(self.max_iterations, state.iteration) + 1
+        self._append_trace(
+            state,
+            iteration,
+            "THINK",
+            "Agent iteration limit reached; running deterministic route finalization.",
+            0.0,
+        )
+        memory = state.working_memory
+
+        if state.plan is None and memory.get("origin") is None:
+            origin_query = memory.get("origin_query")
+            if origin_query:
+                result = await self._execute_tool(
+                    state,
+                    iteration,
+                    "geocode_location",
+                    {"query": str(origin_query)},
+                )
+                if result.get("status") != "ok":
+                    self._set_fallback_infeasible(
+                        state,
+                        str(result.get("error", "The origin could not be geocoded.")),
+                        str(result.get("hint", "Provide a more specific starting location.")),
+                    )
+            else:
+                self._set_fallback_infeasible(
+                    state,
+                    "The origin is unavailable, so travel times cannot be calculated.",
+                    "Geocode the starting location before solving the itinerary.",
+                )
+
+        candidates = _candidate_list(state)
+        errands = memory.get("errands", [])
+        if state.plan is None and not errands:
+            result = await self._invoke(
+                state,
+                iteration,
+                "verify_and_solve_itinerary",
+                {
+                    "origin": memory.get("origin"),
+                    "errands": [],
+                    "candidate_pois": candidates,
+                    "travel_matrix": [],
+                    "weather_windows": _dump(_weather_windows(state)),
+                    "departure_iso": _dump(memory["departure_iso"]),
+                    "deadline_iso": _dump(memory["deadline_iso"]),
+                    "travel_mode": memory.get("travel_mode", "bike"),
+                },
+                verify_and_solve_itinerary,
+            )
+            memory["solver_result"] = result
+            memory["last_solver_result"] = {
+                "status": result.get("status"),
+                "failure_reason": result.get("failure_reason"),
+                "bottleneck_stop": result.get("bottleneck_stop"),
+                "total_mins": result.get("total_mins"),
+            }
+            self._build_plan(state)
+        elif state.plan is None and not candidates:
+            self._set_fallback_infeasible(
+                state,
+                "No candidate locations are available for the requested errands.",
+                "Search for open locations in each errand category.",
+            )
+        elif state.plan is None and memory.get("origin") is None:
+            self._set_fallback_infeasible(
+                state,
+                "The origin is unavailable, so travel times cannot be calculated.",
+                "Geocode the starting location before solving the itinerary.",
+            )
+
+        if state.plan is None:
+            if not _weather_windows(state):
+                await self._get_weather(
+                    state,
+                    iteration,
+                    {
+                        "start_iso": _dump(memory["departure_iso"]),
+                        "end_iso": _dump(memory["deadline_iso"]),
+                    },
+                )
+            matrix = await self._get_matrix(state, iteration, {})
+            solver_arguments = self._fallback_solver_arguments(state, matrix)
+            result = await self._invoke(
+                state,
+                iteration,
+                "verify_and_solve_itinerary",
+                solver_arguments,
+                verify_and_solve_itinerary,
+            )
+            optional_errands = [
+                errand
+                for errand in memory.get("errands", [])
+                if errand.get("optional", False)
+            ]
+            if result.get("status") == "INFEASIBLE" and optional_errands:
+                dropped = min(
+                    optional_errands,
+                    key=lambda errand: int(errand.get("priority", 0)),
+                )
+                memory["errands"] = [
+                    errand
+                    for errand in memory["errands"]
+                    if errand["item_id"] != dropped["item_id"]
+                ]
+                memory.setdefault("dropped_errands", []).append(dropped)
+                memory["healed"] = True
+                memory["recovery_action"] = (
+                    f"fallback dropped lowest-priority optional errand "
+                    f"{dropped['item_id']}"
+                )
+                self._append_trace(
+                    state,
+                    iteration,
+                    "REFLECT",
+                    "The fallback solver found no feasible route with every errand.",
+                    0.0,
+                    tool_result_summary=(
+                        f"solver_id=solver:{state.session_id[:8]}; "
+                        f"status=INFEASIBLE; dropped_errand_id={dropped['item_id']}"
+                    ),
+                )
+                solver_arguments = self._fallback_solver_arguments(state, matrix)
+                result = await self._invoke(
+                    state,
+                    iteration,
+                    "verify_and_solve_itinerary",
+                    solver_arguments,
+                    verify_and_solve_itinerary,
+                )
+            memory["solver_result"] = result
+            memory["last_solver_result"] = {
+                "status": result.get("status"),
+                "failure_reason": result.get("failure_reason"),
+                "bottleneck_stop": result.get("bottleneck_stop"),
+                "total_mins": result.get("total_mins"),
+            }
+            if result.get("status") == "FEASIBLE":
+                await self._ensure_geometry(state, iteration, result)
+            self._build_plan(state)
+
+        if state.plan is None:
+            self._set_fallback_infeasible(
+                state,
+                "The fallback finalizer could not construct a verified itinerary.",
+                "Review the route inputs and retry planning.",
+            )
+        if state.plan is not None and not state.final_rationale:
+            state.final_rationale = (
+                "The deterministic finalizer completed constraint verification "
+                "after the agent reached its iteration limit."
+            )
+        self._append_trace(
+            state,
+            iteration,
+            "REFLECT",
+            "Reviewed the deterministic finalization result.",
+            0.0,
+            tool_result_summary=(
+                f"plan_status={state.plan.status if state.plan else 'missing'}; "
+                f"stop_count={len(state.plan.stops) if state.plan else 0}"
+            ),
+        )
+        self._append_trace(
+            state,
+            iteration,
+            "FINALIZE",
+            "Finalized the itinerary with the deterministic fallback.",
+            0.0,
+        )
+        return state
 
     async def run(self, state: SessionState, task: str) -> SessionState:
         state.contents.append(
@@ -1201,7 +1604,10 @@ class ReActAgentRunner:
                     tool_result_summary=rationale[:240] or "No response text.",
                 )
                 if state.plan is not None:
-                    state.final_rationale = rationale
+                    state.final_rationale = rationale or (
+                        "The itinerary was solver-verified and its route geometry "
+                        "was fetched."
+                    )
                     self._append_trace(
                         state,
                         iteration,
@@ -1249,6 +1655,36 @@ class ReActAgentRunner:
                         ],
                     )
                 )
+                if (
+                    function_name == "fetch_route_geometry"
+                    and isinstance(result, Mapping)
+                    and result.get("status") == "ok"
+                    and state.plan is not None
+                ):
+                    state.final_rationale = (
+                        response.text
+                        or "The itinerary was solver-verified and its route geometry was fetched."
+                    )
+                    self._append_trace(
+                        state,
+                        iteration,
+                        "REFLECT",
+                        "Confirmed the verified route geometry and completed planning.",
+                        0.0,
+                        tool_result_summary=(
+                            f"route_id={result.get('route_id')}; "
+                            f"status={result.get('status')}; "
+                            f"ordered_poi_ids={result.get('ordered_poi_ids', [])}"
+                        ),
+                    )
+                    self._append_trace(
+                        state,
+                        iteration,
+                        "FINALIZE",
+                        "Finalized the verified itinerary after route geometry completed.",
+                        0.0,
+                    )
+                    return state
             self._append_trace(
                 state,
                 iteration,
@@ -1257,27 +1693,7 @@ class ReActAgentRunner:
                 0.0,
                 tool_result_summary=_summary_data(state).__repr__()[:240],
             )
-            if state.plan is not None:
-                continue
-
-        if (
-            state.plan is None
-            and state.working_memory.get("solver_result") is not None
-        ):
-            self._build_plan(state)
-        if state.plan is None:
-            raise RuntimeError(
-                f"Agent did not produce a verified itinerary within "
-                f"{self.max_iterations} iterations."
-            )
-        self._append_trace(
-            state,
-            self.max_iterations,
-            "FINALIZE",
-            "Finalized the verified itinerary at the iteration limit.",
-            0.0,
-        )
-        return state
+        return await self._fallback_finalize(state)
 
 
 def _new_state(
