@@ -5,7 +5,7 @@ import type {
   PlanResponse,
 } from './types'
 
-const API_BASE_URL = 'http://127.0.0.1:8000'
+const API_BASE_URL = import.meta.env.VITE_API_URL || ''
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
@@ -17,17 +17,18 @@ function formatDetail(detail: unknown): string | undefined {
   }
 
   if (Array.isArray(detail)) {
-    const messages = detail.map((entry) => {
-      if (!isRecord(entry)) {
-        return JSON.stringify(entry)
-      }
+    const messages = detail
+      .map((entry) => {
+        if (!isRecord(entry)) {
+          return JSON.stringify(entry)
+        }
 
-      const message = typeof entry.msg === 'string' ? entry.msg : undefined
-      const location = Array.isArray(entry.loc)
-        ? entry.loc.map(String).join('.')
-        : undefined
-      return message && location ? `${location}: ${message}` : message
-    })
+        const message = typeof entry.msg === 'string' ? entry.msg : undefined
+        const location = Array.isArray(entry.loc)
+          ? entry.loc.map(String).join('.')
+          : undefined
+        return message && location ? `${location}: ${message}` : message
+      })
       .filter((message): message is string => Boolean(message))
 
     return messages.length > 0 ? messages.join('; ') : undefined
