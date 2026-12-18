@@ -16,16 +16,16 @@ The six declared tools are:
 
 | Tool | Service or implementation | Purpose |
 | --- | --- | --- |
-| `geocode_location` | Nominatim | Resolve a place or address to coordinates. |
-| `search_pois` | Overpass API | Find nearby OpenStreetMap candidates for errands. |
+| `geocode_location` | TomTom Fuzzy Search, with Nominatim fallback | Resolve an origin place or address to coordinates. |
+| `search_pois` | TomTom Fuzzy Search, with Overpass and Nominatim fallback | Find places from dynamic errand queries within a query- and time-driven radius. |
 | `get_weather_window` | Open-Meteo | Retrieve precipitation forecasts for the planning window. |
 | `get_travel_matrix` | OSRM Table service | Get driving-duration estimates between the origin and candidate locations. |
 | `verify_and_solve_itinerary` | Local constraint solver | Evaluate unique POI assignments and stop orders against opening hours, travel time, rain exposure, and the deadline, including the return trip. |
-| `fetch_route_geometry` | OSRM Route service | Fetch GeoJSON geometry for the selected route. |
+| `fetch_route_geometry` | TomTom Routing, with OSRM fallback | Fetch traffic-aware route geometry, delay estimates, and up to two alternatives. |
 
 The solver considers up to three nearby candidates per errand category and selects the best feasible route. The current implementation enumerates candidate assignments and route permutations; it does not implement branch-and-bound pruning.
 
-The public Nominatim, Overpass, Open-Meteo, and OSRM endpoints do not require API keys for this setup. They are shared services and remain subject to provider terms, availability, and usage limits. Gemini requires a `GEMINI_API_KEY`.
+Named venues and landmarks are resolved as a single exact-place candidate; generic errands continue to search nearby alternatives. TomTom search, origin geocoding, and traffic routing are enabled when the optional `TOMTOM_API_KEY` is configured; otherwise RouteGuard uses the public Overpass, Nominatim, and OSRM services. These shared services remain subject to provider terms, availability, and usage limits. Gemini requires a `GEMINI_API_KEY`. Plan responses include the selected search radius, traffic delay, alternative routes when available, and a Google Maps directions URL.
 
 ## Disruption recovery
 
@@ -57,7 +57,7 @@ copy .env.example .env
 notepad .env
 ```
 
-Set `GEMINI_API_KEY` in `backend\.env`, save the file, then start the API from the same Command Prompt:
+Set `GEMINI_API_KEY` in `backend\.env`; `TOMTOM_API_KEY` is optional. Save the file, then start the API from the same Command Prompt:
 
 ```bat
 uvicorn main:app --reload
